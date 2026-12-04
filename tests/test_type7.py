@@ -142,7 +142,7 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
             return object(), record
         with self.assertRaises(ValueError):
             await session(expected, SimpleNamespace(emit=lambda *a, **kw: None), discover=discover,
-                          open_client=unexpected, codecs=None, generate=unexpected, timeout=unexpected)
+                          open_client=unexpected, codecs=None, generate=unexpected, timeout=lambda: asyncio.timeout(1))
 
     async def test_session_logs_raw_and_completes_only_after_disconnect_without_any_extra_writes(self):
         for close_error in [False, True]:

@@ -99,6 +99,7 @@ dependencies = [
 
 [package.optional-dependencies]
 type7 = [
+    { name = "bleak" },
     { name = "ecdsa" },
     { name = "pycryptodome" },
 ]
@@ -106,6 +107,7 @@ type7 = [
 [package.metadata]
 requires-dist = [
     { name = "bleak", specifier = ">=1.1,<4" },
+    { name = "bleak", marker = "extra == 'type7'", specifier = "==3.1.0" },
     { name = "ecdsa", marker = "extra == 'type7'", specifier = "~=0.19" },
     { name = "pycryptodome", marker = "extra == 'type7'", specifier = "~=3.23" },
 ]

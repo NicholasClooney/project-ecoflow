@@ -134,7 +134,7 @@ write-with-response `0002` and notify `0003`; the additional `0005/0006/0007`
 transport is not used. No BAS was found on this candidate. These observations
 support a bounded protocol diagnostic, not a claim of firmware compatibility.
 
-Use Python 3.13+ and an operator-supplied local checkout of
+Use Python 3.13+, Bleak 3.1.0 (pinned by the `type7` extra), and an operator-supplied local checkout of
 [ha-ef-ble at fb709a6](https://github.com/rabits/ha-ef-ble/tree/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1).
 Only five pure codec source files are loaded after SHA-256 verification. Package
 initializers, HA integration, Connection/DeviceBase/UnsupportedDevice, diagnostics,
@@ -160,7 +160,11 @@ serial and fingerprint to match the private evidence. It makes one connection,
 checks the exact service/characteristic properties, subscribes to `0003`, and
 sends **one** unencrypted Type7 command containing a fresh SECP160r1 public key
 (`01 00` plus 40 public-key bytes) to `0002` with response. Raw notifications are
-stored with UTC timestamps before parsing. CRC-invalid and foreign envelopes
+stored with UTC timestamps before parsing. Notifications received before the
+write call starts are retained with `response_eligible: false`; they cannot
+complete this attempt. A reply arriving after the write starts but before it
+finishes can qualify. This timing window does not cryptographically bind a
+reply to the request. CRC-invalid and foreign envelopes
 never become a successful exchange. The only accepted reply is the reviewed
 43-byte layout with status 0, curve selector 0 and a valid SECP160r1 point;
 other status/curve/layout values stop the attempt, without fallback or retry.
@@ -168,10 +172,29 @@ The status/curve restriction is conservative and has not been tested on the bank
 
 The run stops after validating the reply. There is **no** key-info request,
 user-ID authentication, automatic time sync/ACK, configuration, binding, port
-control or firmware message. Cleanup disconnects the one client; success is
-logged only after cleanup. Discovery, connection and exchange each have a
-`--timeout` bound (maximum 30 seconds), plus a five-second disconnect bound.
-There is no reconnect. If the OS presents a pairing request, cancel and stop.
+control or firmware message. Discovery (including scanner startup/authorization
+and exit), connection and exchange each have an outer `--timeout` deadline
+(maximum 30 seconds), plus a five-second native disconnect deadline. Async
+deadlines depend on the event loop and backend honoring cancellation.
+
+Live Type7 is limited to macOS with the reviewed Bleak 3.1.0 backend. Its public
+`disconnect()` skips pending connections, so this adapter uses the existing
+CoreBluetooth manager's `disconnect(peripheral)` after the connect await has
+unwound. This issues native cancellation for Connecting/Connected/Disconnecting
+and waits for the delegate confirmation; the native peripheral must then be
+Disconnected. The configured connection timeout is also passed to Bleak. A
+timeout or first Ctrl-C follows the same bounded cleanup, without reconnecting.
+`connection_cleanup: native_disconnected` records confirmation; `unconfirmed`
+means cleanup failed or exceeded its deadline and the attempt failed. A forced
+process kill cannot guarantee cleanup. This private-backend integration requires
+fresh review before changing Bleak versions.
+
+Capture errors are checked before sending and after cleanup, including callbacks
+already queued on the event loop. Subscription-time recording failure prevents
+the write; cleanup-time recording failure prevents `session_end: preauth_only`.
+Normal local disconnect is distinguished from an unexpected disconnect during
+the exchange. Success is logged only after cleanup and capture checks. If the
+OS presents a pairing request, cancel and stop.
 
 Neither an account User ID nor a password/token is accepted by this phase.
 The ephemeral private/shared keys are not logged or saved; the logged request
@@ -202,7 +225,11 @@ Tests inject reads and clocks; no Bluetooth radio or official App is used.
 They cover protocol refusal, standard SOC polling, invalid frames, disconnects,
 read timeouts, raw-data preservation, offline decoding, private exclusive file
 creation, payload-free scan stdout, scan deadline vs internal errors, and
-connection cleanup failures in both GATT-only and BAS sessions.
+connection cleanup failures in both GATT-only and BAS sessions. Type7 regressions
+exercise the installed Bleak scan helper and CoreBluetooth client/manager with
+synthetic native objects (never allocating a native radio manager), including
+pending-connect cancellation, internal/external deadline races, missing native
+confirmation, early/stale replies, and subscription/cleanup capture errors.
 They do not count as hardware tests.
 
 At the initial development checkpoint, 12 offline tests passed with Python
