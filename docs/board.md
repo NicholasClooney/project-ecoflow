@@ -1,8 +1,9 @@
-# Live terminal board and recordings
+# Live terminal, web board and recordings
 
 [Project overview](../README.md)
 
-From the repository root, after `uv sync --python 3.13 --extra type7`, run
+From the repository root, run `uv run --extra type7 ecoflow-board` on first use.
+Alternatively, run `uv sync --python 3.13 --extra type7` once, then
 `uv run ecoflow-board`. Defaults reuse `captures/selected-scan.jsonl` and the
 pinned checkout at `captures/ha-ef-ble`. `--check` validates them offline;
 `--demo` uses synthetic data only, with `--once` for scripted single-frame output.
@@ -48,3 +49,91 @@ ls -1t captures/board-*.jsonl | head -1
 A custom initial `--output` file keeps its chosen name. Captures are Git-ignored
 and remain local; do not commit them. For hardware comparison, follow the
 [sampling evidence procedure](sampling.md).
+
+
+## Web board
+
+```sh
+# First run (installs the optional Type7 dependencies too):
+uv run --extra type7 ecoflow-board --web
+# After uv sync --python 3.13 --extra type7:
+uv run ecoflow-board --web-only
+```
+
+Open <http://127.0.0.1:8473/>. `--web` runs the existing TUI and HTTP in one
+process and event loop, using one state and one authenticated BLE session.
+`--web-only` does not create a terminal UI or keyboard controls; the hidden
+identity prompt and Keychain preparation still run as usual. Stop it with
+Ctrl-C. `--temporary-id` works in both web modes. `--web` and `--web-only` are
+mutually exclusive; neither accepts `--demo`, `--check`, `--clear-id` or
+`--replace-id`. `--width` is only for a terminal, and `--once` remains demo-only.
+
+The HTTP listener binds only `127.0.0.1`; there is no public bind option.
+`--web-port PORT` (1–65535, default 8473) requires a web mode. If binding fails,
+the command reports the local URL and suggests checking its owner or selecting
+another port before BLE or identity preparation starts. Evidence/codecs are
+still validated first. Closing the session with q/Esc in the TUI, Ctrl-C,
+disconnection or an error closes HTTP and outstanding requests too. Reloading
+or opening multiple browser tabs does not create more BLE sessions.
+
+The page reads `GET /api/snapshot`; `/`, `/index.html`, `/board.css` and
+`/board.js` are packaged local assets. Other routes (including demo queries)
+are unavailable. HTTP is read-only: no device writes or recording controls.
+Values remain candidate/unverified, with missing, stale or disconnected data
+blank. The page's REC reads the current shared recording state on every poll;
+TUI `r` changes appear in the browser. In `--web-only`, recording is off unless
+`--output captures/NEW.jsonl` starts it automatically, and runs until exit.
+`--live-step-seconds` controls the two Live brightness dwell times in both UIs;
+it does not change polling or REC timing. No daemon, IPC or separate collector
+is installed.
+
+## Private Tailscale access
+
+The application serves local HTTP. Tailscale Serve provides the separate HTTPS
+route inside your tailnet. The current development machine already has its
+8473 mapping; do not replace it or stop an unknown process. A temporary page
+marked **DEMO** is synthetic and must not be treated as a live device session.
+Its owner must retire that preview before starting the real board on 8473.
+
+On a new machine, inspect both the local port and existing Serve routes first:
+
+```sh
+lsof -nP -iTCP:8473 -sTCP:LISTEN
+tailscale serve status
+```
+
+If either port/route is already owned, coordinate with its owner or choose a
+free port. Once 8473 is available, start the board, then add only its dedicated
+HTTPS port (leave other Serve routes unchanged):
+
+```sh
+tailscale serve --bg --https=8473 http://127.0.0.1:8473
+tailscale serve status
+```
+
+Use `https://<tailnet-hostname>:8473/`, replacing the placeholder with the full
+DNS hostname printed by Serve. The viewing device must be connected to the
+same tailnet and allowed by its access policy. HTTPS/MagicDNS setup may be
+required on first use. This uses Serve, not public Funnel. If the local board
+uses `--web-port 8474`, point the dedicated Serve route at
+`http://127.0.0.1:8474` instead. Remove only this HTTPS route when no longer
+needed with `tailscale serve --https=8473 off`; do not reset all Serve settings.
+See the [official Serve command reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
+
+## FAQ
+
+- **The port is occupied.** Inspect the listener above. Do not kill an unknown
+  process or launch a second real BLE collector; stop the known board first,
+  or use an isolated synthetic test on another port.
+- **Local page works, tailnet URL does not.** Check `tailscale serve status`,
+  its target port, the full hostname, the client's tailnet connection and
+  access policy. Include `:8473` in the HTTPS URL.
+- **Waiting, stale, offline or blank values.** Authentication alone is not a
+  telemetry sample. Wait for valid candidate data; stale values are withheld.
+  A stopped HTTP process cannot deliver fresh state; restart explicitly after
+  diagnosing the connection. There is no automatic BLE reconnect.
+- **REC is off.** Start it with `r` in an interactive TUI, or supply a new
+  `--output` file at launch. A browser cannot toggle recording. Live and REC
+  indicators describe different things.
+- **I want an offline demo.** Use `uv run --extra type7 ecoflow-board --demo`.
+  The production web CLI deliberately rejects demo mode and demo URL queries.

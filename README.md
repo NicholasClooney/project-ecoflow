@@ -70,7 +70,16 @@ checkout at `captures/ha-ef-ble` (override with `--evidence` and `--upstream`):
 uv run --extra type7 ecoflow-board --demo --width 32
 uv run --extra type7 ecoflow-board --check
 uv run --extra type7 ecoflow-board
+uv run --extra type7 ecoflow-board --web
 ```
+
+`--web` adds a read-only page at <http://127.0.0.1:8473/> to the same
+terminal session; `--web-only` hides the terminal UI. Both share one BLE
+connection. After `uv sync --python 3.13 --extra type7`, the shorter
+`uv run ecoflow-board --web` also works. Check port availability before starting;
+`--web-port 8474` selects another loopback port. The [board guide](docs/board.md)
+covers private Tailscale access at `https://<tailnet-hostname>:8473/` and recording.
+Web modes cannot be combined with `--demo`.
 
 The board authenticates once and receives until `q`, Esc, Ctrl-C or disconnection, with
 no automatic reconnect. Demo/check never access Bluetooth or Keychain. Live

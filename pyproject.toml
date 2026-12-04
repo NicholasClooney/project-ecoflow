@@ -30,3 +30,6 @@ namespaces = false
 
 [tool.setuptools]
 include-package-data = false
+
+[tool.setuptools.package-data]
+ecoflow_ble = ["board_static/index.html", "board_static/board.css", "board_static/board.js"]

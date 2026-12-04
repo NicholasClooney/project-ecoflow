@@ -13,7 +13,7 @@ import sys
 import textwrap
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -22,6 +22,10 @@ from ecoflow_ble.capture import positive_seconds, private_sample_paths
 
 class IdentityCancelled(Exception):
     """Cancellation during synchronous identity preparation, without secret data."""
+
+
+class WebBindError(RuntimeError):
+    """A fixed loopback-listener diagnostic without native exception details."""
 
 
 class CleanupError(RuntimeError):
@@ -364,6 +368,22 @@ async def run_board(operation, *, state, terminal=None, recording=None, record=N
                          recording=recording, record=record)
 
 
+async def run_web_board(operation, *, state, port=8473, live_step_seconds=2,
+                        terminal=None, record=None):
+    """Serve the same state and single collection on this event loop."""
+    from ecoflow_ble.board_web import serve_board
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(serve_board(
+                lambda: state.snapshot(now=time.monotonic()), port=port,
+                live_step_seconds=live_step_seconds))
+        except OSError:
+            raise WebBindError(
+                f"Cannot listen on http://127.0.0.1:{port}/; the port may be in use. "
+                "Check its owner or choose --web-port PORT.") from None
+        return await run_board(operation, state=state, terminal=terminal, record=record)
+
+
 def demo(state, *, now, emit=None):
     state.set_connection("connected")
     def observe(event, data):
@@ -396,6 +416,10 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     mode.add_argument("--clear-id", action="store_true", help="Delete only this board's Keychain identity and exit")
     mode.add_argument("--replace-id", action="store_true", help="Replace this board's Keychain identity with hidden input and exit")
     mode.add_argument("--temporary-id", action="store_true", help="Hidden input for this run only; never access Keychain")
+    web = parser.add_mutually_exclusive_group()
+    web.add_argument("--web", action="store_true", help="Run terminal and read-only HTTP board together (127.0.0.1:8473)")
+    web.add_argument("--web-only", action="store_true", help="Run HTTP board without terminal UI; Ctrl-C stops")
+    parser.add_argument("--web-port", type=int, help="Loopback HTTP port, 1-65535 (default: 8473); requires a web mode")
     parser.add_argument("--device", help="Optional exact device selector; otherwise use the unique evidenced candidate")
     parser.add_argument("--evidence", default="captures/selected-scan.jsonl")
     parser.add_argument("--upstream", default="captures/ha-ef-ble")
@@ -410,10 +434,17 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         parser.error("Use timeout <=30 and width >=1")
     if args.once and not args.demo:
         parser.error("--once requires --demo")
+    web_enabled = args.web or args.web_only
+    if args.web_port is not None and (not web_enabled or not 1 <= args.web_port <= 65535):
+        parser.error("--web-port requires --web or --web-only and a port from 1 to 65535")
+    if web_enabled and (args.demo or args.check or args.clear_id or args.replace_id):
+        parser.error("--web/--web-only cannot be combined with --demo, --check, --clear-id or --replace-id")
+    if args.web_only and args.width is not None:
+        parser.error("--width requires a terminal; omit it with --web-only")
     output = output or sys.stdout
     environment = os.environ if environment is None else environment
     from ecoflow_ble.board_view import BoardState, render_board
-    terminal = Terminal(output, environment=environment, width=args.width)
+    terminal = None if args.web_only else Terminal(output, environment=environment, width=args.width)
     state = BoardState()
     state.live_step_seconds = args.live_step_seconds
     from ecoflow_ble.board_recording import BoardRecorder, RecordingError
@@ -505,18 +536,26 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                 recorder.close()
 
         with BoardRecorder(state) as recorder:
-            terminal.on_record = recorder.toggle
+            if terminal is not None:
+                terminal.on_record = recorder.toggle
             if args.output:
                 recorder.start(path)
             async def execute():
                 nonlocal runner_task
                 runner_task = asyncio.current_task()
+                if web_enabled:
+                    return await run_web_board(operation, state=state, terminal=terminal,
+                        record=recorder.emit, port=args.web_port or 8473,
+                        live_step_seconds=args.live_step_seconds)
                 return await run_board(operation, state=state, terminal=terminal,
                                        record=recorder.emit)
             asyncio.run(execute())
     except (KeyboardInterrupt, IdentityCancelled):
         print("Board stopped by user.", file=sys.stderr)
         raise SystemExit(130)
+    except WebBindError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)
     except CleanupError:
         print("Connection cleanup was not confirmed; check Bluetooth before retrying.", file=sys.stderr)
         raise SystemExit(1)
@@ -534,7 +573,8 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         print(f"Board stopped ({type(exc).__name__}); cleanup attempted, no automatic retry.", file=sys.stderr)
         raise SystemExit(1)
     finally:
-        terminal.restore()
+        if terminal is not None:
+            terminal.restore()
 
 
 if __name__ == "__main__":
