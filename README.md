@@ -117,6 +117,15 @@ They cover protocol refusal, standard SOC polling, invalid frames, disconnects,
 read timeouts, raw-data preservation, offline decoding and file protection.
 They do not count as hardware tests.
 
+At the initial development checkpoint, 12 offline tests passed with Python
+3.13.13 / Bleak 3.1.0. An independent runner also exercised the development
+scanner on the operator's Mac with Python 3.12.11 / Bleak 3.1.0 at
+2026-12-04T11:42:18Z–11:42:33Z: 55 unique devices, no confirmed EcoFlow
+candidate, exit 0 (`scan_only`). No device was connected, no telemetry was
+read, and no App comparison passed. Scanning was then paused for the user to
+wake and identify the target. This is transport evidence only, not a product
+compatibility result.
+
 ## Sources and reuse boundary
 
 Consulted on 2026-12-04. These are protocol leads, not evidence of this unit's
