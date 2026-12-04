@@ -4,9 +4,13 @@
 
 ## Public-key-only diagnostic
 
-This path accepts only the evidenced `EF-P51<serial-suffix>` P511 identity: a 40-byte
+This path validates privately selected P511/Type7 identity evidence: a 40-byte
 manufacturer record under company ID `0xB5B5`, protocol byte `0x13`, serial
-prefix `P511` and flags `0xBE` (encryption type 7). The selected `0001` service
+prefix `P511` and flags `0xBE` (encryption type 7). The local name must be
+`EF-P51` followed by the last four ASCII characters of that record's serial.
+No operator-specific name or serial suffix is embedded in this repository.
+Fresh discovery must match the complete serial and local identifier in the
+private selection evidence. Other units remain unverified. The selected `0001` service
 must expose write-with-response `0002` and notify `0003`; the additional
 `0005/0006/0007` transport is not used. These are strict diagnostic boundaries,
 not a firmware compatibility claim. See the [earlier trials](validation/2026-12-04-early-trials.md).

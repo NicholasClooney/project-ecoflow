@@ -33,7 +33,6 @@ its form regression without network access.
   splitting the README. Old root-script invocation instructions were removed.
 
 This is packaging and offline behavior evidence, not a new hardware comparison.
-The main working tree's editable environment refresh is a separate landing step.
 
 ## Archive ownership review follow-up
 

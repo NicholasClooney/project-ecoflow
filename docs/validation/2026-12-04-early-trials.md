@@ -38,4 +38,3 @@ the protocol or other telemetry fields.
 The original local HTML flow previously succeeded for the operator. The hardened
 version has offline checks only; no further login is required merely to validate
 this change. Server or browser changes may still cause failure.
-

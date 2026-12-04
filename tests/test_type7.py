@@ -10,9 +10,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from ecoflow_ble.type7 import (Inbox, NOTIFY, SERVICE, TARGET_NAME, WRITE, ReplyFrames, exchange_only,
+from ecoflow_ble.type7 import (Inbox, NOTIFY, SERVICE, WRITE, ReplyFrames, exchange_only,
                    generate_exchange, identity_from_capture, parse_identity, session, transport_handles)
 from ecoflow_ble.upstream import load_codecs
+
+
+# Entire identity is synthetic, including the advertised suffix.
+TARGET_NAME = "EF-P510000"
 
 
 def advertisement_record(**overrides):
@@ -43,6 +47,25 @@ def unexpected(*args, **kwargs):
 
 
 class IdentityTests(unittest.TestCase):
+    def test_private_evidence_selects_its_own_suffix_and_rejects_mismatched_names_or_serials(self):
+        record = advertisement_record()
+        raw = bytearray.fromhex(record["manufacturer_data"]["46517"])
+        raw[13:17] = b"A1B2"
+        alternate = {**record, "name": "EF-P51A1B2",
+                     "manufacturer_data": {"46517": raw.hex()}}
+        identity = parse_identity(alternate)
+        self.assertEqual(identity.serial, bytes(raw[1:17]))
+        for name in [record["name"], "OTHER", "", None]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parse_identity({**alternate, "name": name})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scan.jsonl"
+            path.write_text(json.dumps(alternate) + "\n")
+            self.assertEqual(identity_from_capture(path, "SELECTED-ID"), identity)
+            path.write_text(json.dumps(record) + "\n" + json.dumps(alternate) + "\n")
+            with self.assertRaises(ValueError):
+                identity_from_capture(path, "SELECTED-ID")
+
     def test_existing_exact_candidate_is_bound_privately_and_other_fingerprints_are_refused(self):
         record = advertisement_record()
         identity = parse_identity(record)

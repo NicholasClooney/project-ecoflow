@@ -7,3 +7,12 @@ captures/
 .coverage
 htmlcov/
 /local-drafts/
+
+# Local editor, tooling and credential files
+.DS_Store
+.env
+.env.*
+.worktrees/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

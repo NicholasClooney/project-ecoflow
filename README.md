@@ -44,16 +44,26 @@ uv run ecoflow-inspect captures/gatt.jsonl
 Scanning and default GATT inspection do not write control or authentication
 messages. For one-shot sampling, supply the matching scan evidence and a local
 [ha-ef-ble checkout pinned to fb709a6](https://github.com/rabits/ha-ef-ble/tree/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1).
+Prepare that checkout locally (it is ignored by Git and is never bundled with
+this project):
+
+```sh
+mkdir -p captures
+chmod 700 captures
+git clone https://github.com/rabits/ha-ef-ble.git captures/ha-ef-ble
+git -C captures/ha-ef-ble checkout --detach fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1
+```
+
 First validate offline, then run the sampler when ready:
 
 ```sh
 uv run ecoflow-battery-sample \
   --device 'UUID-FROM-THIS-MAC' --evidence captures/scan.jsonl \
-  --upstream '/path/to/pinned/ha-ef-ble' --check
+  --upstream captures/ha-ef-ble --check
 
 uv run ecoflow-sample \
   --device 'UUID-FROM-THIS-MAC' --evidence captures/scan.jsonl \
-  --upstream '/path/to/pinned/ha-ef-ble'
+  --upstream captures/ha-ef-ble
 ```
 
 `--check` does not scan, connect or prompt. The live sampler prompts for the
@@ -67,15 +77,17 @@ working directory. Output files are private and never overwrite an existing
 capture. See [sampling and evidence](docs/sampling.md) for defaults and comparison
 procedures.
 
-For a live terminal and web board, reuse `captures/selected-scan.jsonl` and the pinned
-checkout at `captures/ha-ef-ble` (override with `--evidence` and `--upstream`):
+For a live terminal and web board, reuse the scan and pinned checkout above.
+Pass `--evidence captures/scan.jsonl` as shown; without it, the board expects
+`captures/selected-scan.jsonl`. The upstream default is `captures/ha-ef-ble`.
+The demo requires neither file:
 
 ```sh
 uv run ecoflow-board --demo --width 32
-uv run ecoflow-board --check
-uv run ecoflow-board
-uv run ecoflow-board --web-only
-uv run ecoflow-board --no-web
+uv run ecoflow-board --evidence captures/scan.jsonl --check
+uv run ecoflow-board --evidence captures/scan.jsonl
+uv run ecoflow-board --evidence captures/scan.jsonl --web-only
+uv run ecoflow-board --evidence captures/scan.jsonl --no-web
 ```
 
 The default command runs the TUI and read-only page at

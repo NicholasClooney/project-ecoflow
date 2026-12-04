@@ -30,10 +30,11 @@ async def phase(name, *, seconds, emit, timeout=asyncio.timeout, now=time.monoto
 async def discover_selected(expected, *, make_scanner, seconds, emit, cleanup_seconds=5,
                             timeout=asyncio.timeout, now=time.monotonic, parse_record=None):
     # Imported lazily to keep type7's public session helpers usable offline.
-    from ecoflow_ble.type7 import TARGET_NAME, finish_cleanup, parse_identity
+    from ecoflow_ble.type7 import finish_cleanup, parse_identity
     # python -m ecoflow_ble.type7 owns __main__.Identity. Use its parser so
     # dataclass equality compares instances of the same class, not two imports.
     parse_record = parse_record or parse_identity
+    expected_name = "EF-P51" + expected.serial[-4:].decode("ascii")
 
     ready = asyncio.Event()
     result = None
@@ -55,7 +56,7 @@ async def discover_selected(expected, *, make_scanner, seconds, emit, cleanup_se
             counts["selected_advertisements"] += 1
             if counts["selected_advertisements"] == 1:
                 emit("discovery", status="selected_identifier_seen")
-            if data.local_name != TARGET_NAME:
+            if data.local_name != expected_name:
                 return
             counts["selected_name_seen"] = True
             record = advertisement(device, data)

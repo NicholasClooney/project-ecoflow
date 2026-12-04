@@ -22,7 +22,6 @@ from ecoflow_ble.upstream import UPSTREAM_COMMIT, load_codecs
 SERVICE = "00000001-0000-1000-8000-00805f9b34fb"
 WRITE = "00000002-0000-1000-8000-00805f9b34fb"
 NOTIFY = "00000003-0000-1000-8000-00805f9b34fb"
-TARGET_NAME = "EF-P510000"
 
 
 @dataclass(frozen=True, repr=False)
@@ -32,18 +31,18 @@ class Identity:
 
 
 def parse_identity(record, *, allow_initial_short=False):
-    """Recognize the measured fingerprint; do not infer model from a name alone."""
+    """Validate P511 evidence and the name/serial relation, never a personal suffix."""
     try:
         raw = bytes.fromhex(record["manufacturer_data"]["46517"])
         device_id = record["device_id"]
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Missing or invalid manufacturer identity evidence") from exc
     initial_short = allow_initial_short and not record.get("name") and len(raw) == 24
+    expected_name = "EF-P51" + raw[13:17].decode("ascii", errors="replace")
     if (not isinstance(device_id, str) or not device_id
-            or not (initial_short or (record.get("name") == TARGET_NAME and len(raw) == 40))
+            or not (initial_short or (record.get("name") == expected_name and len(raw) == 40))
             or raw[0] != 0x13 or raw[1:5] != b"P511" or raw[22] != 0xBE
-            or not raw[1:17].isascii() or not raw[1:17].isalnum()
-            or raw[13:17] != b"0000"):
+            or not raw[1:17].isascii() or not raw[1:17].isalnum()):
         raise ValueError("Advertisement does not match the measured P511/Type7 candidate")
     return Identity(device_id.casefold(), raw[1:17])
 
@@ -56,7 +55,7 @@ def identity_from_capture(path, selected_id):
             row = json.loads(line)
             if row.get("event") == "advertisement" and row.get("device_id", "").casefold() == selected_id.casefold():
                 matches.append(parse_identity(row, allow_initial_short=True))
-                complete |= row.get("name") == TARGET_NAME
+                complete |= bool(row.get("name"))
     if not complete or not matches or any(item != matches[0] for item in matches):
         raise ValueError("Selected device lacks consistent P511 evidence in this capture")
     return matches[0]

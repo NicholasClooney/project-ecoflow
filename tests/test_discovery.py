@@ -103,6 +103,21 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(b.scanning)
         self.assertFalse(self.rows[-1]["identity_matched"])
 
+    async def test_private_selected_suffix_matches_fresh_evidence_without_a_fixed_device_name(self):
+        record = advertisement_record()
+        raw = bytearray.fromhex(record["manufacturer_data"]["46517"])
+        raw[13:17] = b"A1B2"
+        record = {**record, "name": "EF-P51A1B2", "manufacturer_data": {"46517": raw.hex()}}
+        device, data = delivery()
+        data.local_name = record["name"]
+        data.manufacturer_data = {46517: bytes(raw)}
+        boundary = scanner_boundary(deliveries=[(device, data)])
+        _, observed = await discover_selected(parse_identity(record),
+            make_scanner=boundary.make_scanner, seconds=30, emit=self.emit)
+        self.assertEqual(parse_identity(observed), parse_identity(record))
+        self.assertFalse(boundary.scanning)
+        self.assertNotIn(record["name"], json.dumps(self.rows))
+
     async def test_stop_timeout_or_missing_native_stop_confirmation_cannot_return_a_match(self):
         for options in [dict(stop_blocks=True), dict(stop_stays_active=True)]:
             with self.subTest(options=options):
