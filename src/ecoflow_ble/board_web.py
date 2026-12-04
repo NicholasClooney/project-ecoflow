@@ -71,7 +71,7 @@ def _public_snapshot(value):
     totals = _mapping(source.get("totals")) if live else {}
     ports = _mapping(source.get("ports")) if live else {}
     state = battery.get("state_code")
-    return {
+    result = {
         "connection": connection,
         "freshness": freshness,
         "sample_age_seconds": age,
@@ -89,6 +89,10 @@ def _public_snapshot(value):
             } for port in _PORTS
         },
     }
+    groups = (result["battery"], result["totals"], *result["ports"].values())
+    if live and not any(value is not None for group in groups for value in group.values()):
+        result["freshness"] = "waiting"
+    return result
 
 
 def _request(header):

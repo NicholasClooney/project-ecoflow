@@ -97,7 +97,7 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_waiting_offline_and_unknown_states_never_return_old_readings(self):
         for freshness in ("stale", "waiting", "offline", None, "SECRET", [], {}):
             with self.subTest(freshness=freshness):
-                async with web.serve_board(lambda: sample(freshness=freshness), port=0) as port:
+                async with web.serve_board(lambda: sample(freshness=freshness, recording=True), port=0) as port:
                     status, _, body = await request(port)
                 self.assertEqual(status, 200)
                 value = json.loads(body)
@@ -105,6 +105,7 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(v is None for v in value["totals"].values()))
                 self.assertTrue(all(v is None for p in value["ports"].values() for v in p.values()))
                 self.assertEqual(value["sample_age_seconds"], 0.25)
+                self.assertIs(value["recording"], True)
                 self.assertEqual(value["freshness"], freshness if freshness in ("stale", "waiting", "offline") else None)
                 self.assertNotIn(b"SECRET", body)
 
@@ -173,6 +174,51 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(value["ports"], {p: dict.fromkeys(sample()["ports"][p]) for p in sample()["ports"]})
                 self.assertNotIn(b"SECRET", body)
 
+    async def test_live_snapshot_without_display_fields_waits_and_preserves_recording(self):
+        for recording in (False, True):
+            for telemetry in ({}, {"battery": {}, "totals": {}, "ports": {}},
+                              {"battery": None, "totals": [], "ports": "SECRET"},
+                              {"battery": {"serial": "SECRET"}, "totals": {"raw": 1},
+                               "ports": {"C5": {"watts": 1}}}):
+                with self.subTest(recording=recording, telemetry=telemetry):
+                    source = {"connection": "connected", "freshness": "live",
+                              "sample_age_seconds": 0.2, "recording": recording, **telemetry}
+                    async with web.serve_board(lambda: source, port=0) as port:
+                        status, _, body = await request(port)
+                    value = json.loads(body)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(value["freshness"], "waiting")
+                    self.assertEqual(value["sample_age_seconds"], 0.2)
+                    self.assertIs(value["recording"], recording)
+                    self.assert_empty_telemetry(value)
+
+    async def test_each_valid_display_field_can_make_a_partial_snapshot_live_including_zero(self):
+        fields = [(("battery", key), 0) for key in sample()["battery"]]
+        fields += [(("totals", key), 0) for key in sample()["totals"]]
+        fields += [(("ports", port, key), 0) for port in sample()["ports"]
+                   for key in ("watts", "volts", "amps")]
+        fields += [(("ports", port, "direction"), direction) for port in sample()["ports"]
+                   for direction in ("in", "out", "idle")]
+        for path, reading in fields:
+            with self.subTest(path=path, reading=reading):
+                source = sample(battery={}, totals={}, ports={}, recording=True)
+                container = source
+                for key in path[:-1]:
+                    container = container.setdefault(key, {})
+                container[path[-1]] = reading
+                async with web.serve_board(lambda: source, port=0) as port:
+                    status, _, body = await request(port)
+                value = json.loads(body)
+                self.assertEqual(status, 200)
+                self.assertEqual(value["freshness"], "live")
+                self.assertIs(value["recording"], True)
+                container = value
+                for key in path[:-1]:
+                    container = container[key]
+                self.assertEqual(container[path[-1]], reading)
+                container[path[-1]] = None
+                self.assert_empty_telemetry(value)
+
     async def test_values_cannot_smuggle_strings_booleans_nonfinite_numbers_or_nested_data(self):
         for bad in (True, "SECRET", {"raw": "SECRET"}, [5], float("nan"), float("inf"), 10**400):
             with self.subTest(bad=type(bad).__name__):
@@ -184,7 +230,7 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                     status, _, body = await request(port)
                 self.assertEqual(status, 200)
                 value = json.loads(body)
-                self.assertEqual(value["freshness"], "live")
+                self.assertEqual(value["freshness"], "waiting")
                 self.assertEqual(value["recording"], True if bad is True else None)
                 self.assertTrue(all(v is None for v in value["battery"].values()))
                 self.assertTrue(all(v is None for v in value["totals"].values()))
