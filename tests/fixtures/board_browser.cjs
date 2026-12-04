@@ -80,6 +80,8 @@ const context = {
                   freshness: board.dataset.freshness,
                   battery_state: elements.get("battery-state").textContent,
                   discharge_summary: elements.get("discharge-summary").textContent,
+                  session_elapsed: elements.get("session-elapsed").textContent,
+                  monitored_total: elements.get("monitored-total").textContent,
                   soc: elements.get("soc").textContent });
   }
   process.stdout.write(JSON.stringify(output));

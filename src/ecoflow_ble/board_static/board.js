@@ -29,6 +29,13 @@
   };
   const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
   const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+  const duration = (seconds) => {
+    if (!isCount(seconds)) return UNKNOWN;
+    const pad = (value) => String(value).padStart(2, "0");
+    const minutes = Math.floor(seconds / 60);
+    const clock = `${pad(minutes % 60)}:${pad(seconds % 60)}`;
+    return seconds < 3600 ? clock : `${Math.floor(seconds / 3600)}:${clock}`;
+  };
   const number = (value, digits = 1) => isNumber(value) ? value.toFixed(digits) : UNKNOWN;
   const record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const ports = ["C1", "C2", "C3", "C4"];
@@ -106,18 +113,15 @@
     field("notice", transportError || messages[freshness]);
     document.getElementById("sample-age-row").hidden = freshness === "live";
     field("sample-age", age === null || freshness === "live" ? UNKNOWN : `${Math.floor(age)} 秒`);
+    field("session-elapsed", duration(snapshot?.session_elapsed_seconds));
+    field("monitored-total", duration(snapshot?.monitored_total_seconds));
     const recordingKnown = freshness === "live" && typeof snapshot.recording === "boolean";
     const recording = recordingKnown ? (snapshot.recording ? "on" : "off") : "unknown";
     document.getElementById("recording").dataset.recording = recording;
     const recordingParts = [`REC ${recordingKnown ? recording : UNKNOWN}`];
     if (recording === "on") {
       const seconds = snapshot.recording_elapsed_seconds;
-      if (isCount(seconds)) {
-        const pad = (value) => String(value).padStart(2, "0");
-        const minutes = Math.floor(seconds / 60);
-        const clock = `${pad(minutes % 60)}:${pad(seconds % 60)}`;
-        recordingParts.push(seconds < 3600 ? clock : `${Math.floor(seconds / 3600)}:${clock}`);
-      }
+      if (isCount(seconds)) recordingParts.push(duration(seconds));
       const bytes = snapshot.recording_bytes;
       if (isCount(bytes)) {
         const count = BigInt(bytes);
@@ -138,13 +142,7 @@
     // 0 was confirmed with every input/output unplugged; 1/2 match the CMS enum.
     // Never present a retained state as a current idle/charging/discharging state.
     let discharge = `Discharging × ${isCount(snapshot?.discharge_count) ? snapshot.discharge_count : UNKNOWN}`;
-    if (isCount(snapshot?.discharge_total_seconds)) {
-      const seconds = snapshot.discharge_total_seconds;
-      const pad = (value) => String(value).padStart(2, "0");
-      const minutes = Math.floor(seconds / 60);
-      const clock = `${pad(minutes % 60)}:${pad(seconds % 60)}`;
-      discharge += ` · Total ${seconds < 3600 ? clock : `${Math.floor(seconds / 3600)}:${clock}`}`;
-    } else discharge += ` · Total ${UNKNOWN}`;
+    discharge += ` · Total ${duration(snapshot?.discharge_total_seconds)}`;
     field("discharge-summary", discharge);
     const state = freshness === "live" ? ({ 0: "空闲", 1: "放电", 2: "充电" }[code] || "未知状态") : labels[freshness];
     field("battery-state", Number.isInteger(code) ? `${state} · 原码 ${code}` : UNKNOWN);

@@ -74,7 +74,8 @@ def _public_snapshot(value):
     state = battery.get("state_code")
     result = {
         "connection": connection,
-        **{key: source[key] for key in ("discharge_count", "discharge_total_seconds")
+        **{key: source[key] for key in ("discharge_count", "discharge_total_seconds",
+                                      "session_elapsed_seconds", "monitored_total_seconds")
            if type(source.get(key)) is int and 0 <= source[key] <= 2**53 - 1},
         "freshness": freshness,
         "sample_age_seconds": age,
