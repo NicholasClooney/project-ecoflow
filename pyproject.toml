@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ecoflow-ble-probe"
+version = "0.1.0"
+description = "Evidence-first, read-only BLE inspection for EcoFlow RAPID Pro"
+requires-python = ">=3.11"
+dependencies = ["bleak>=1.1,<4"]
+
+[project.scripts]
+ecoflow-scan = "scan:main"
+ecoflow-probe = "probe:main"
+ecoflow-inspect = "protocol:main"
+
+[tool.setuptools]
+py-modules = ["scan", "probe", "protocol", "capture"]

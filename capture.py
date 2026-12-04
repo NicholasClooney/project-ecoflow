@@ -1,0 +1,51 @@
+"""Append-only JSONL evidence with UTC and monotonic timestamps."""
+
+import argparse
+import json
+import math
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def positive_seconds(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return number
+
+
+class Capture:
+    """Flush each event; never overwrite an earlier session."""
+
+    def __init__(self, path, *, now=utc_now, monotonic=time.monotonic):
+        self.path = Path(path)
+        self.now = now
+        self.monotonic = monotonic
+        self.start = monotonic()
+        self.sequence = 0
+        self.file = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = self.path.open("x", encoding="utf-8")
+        return self
+
+    def emit(self, kind, **fields):
+        record = dict(fields, schema=1, event=kind, timestamp_utc=self.now(),
+                      elapsed_s=round(self.monotonic() - self.start, 6), sequence=self.sequence)
+        self.file.write(json.dumps(record, allow_nan=False, sort_keys=True) + "\n")
+        self.file.flush()
+        self.sequence += 1
+        return record
+
+    def __exit__(self, *_):
+        self.file.close()
+
+
+def default_path(prefix):
+    return Path("captures") / (prefix + "-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + ".jsonl")
