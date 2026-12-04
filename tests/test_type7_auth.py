@@ -570,9 +570,10 @@ main()
                 evidence = Path(directory) / 'scan.jsonl'
                 evidence.write_text(json.dumps(advertisement_record()) + '\n')
                 output = Path(directory) / 'capture.jsonl'
-                async def offline_run(args, expected, codecs, recorder, *, driver, write_limit, mode, driver_owns_timeout):
+                async def offline_run(args, expected, codecs, recorder, *, driver, write_limit, mode, driver_owns_timeout, prepare):
                     self.assertTrue(driver_owns_timeout)
                     self.assertEqual(write_limit, 4)
+                    prepare()
                     if has_power:
                         raw = display_frame(f.codecs, soc_field(88) + numeric(3, 52.25) + message(852, numeric(1, -0.0)))
                         f.hooks.auth_chunks = [await f.encrypt_raw(raw)]
@@ -625,3 +626,49 @@ main()
                 type7_auth.run_discovery, type7_auth.run, type7_auth.private_user_id, sys.argv = original
             self.assertIn("no connection or authentication", terminal.getvalue())
             self.assertEqual(json.loads(output.read_text())["status"], "target_discovered")
+
+    def test_sample_entry_uses_twenty_seconds_four_writes_and_summarizes_only_the_last_frame(self):
+        import type7_auth
+        from test_sample import project
+        with project() as root:
+            f = self.fixture()
+            (root / "captures").mkdir()
+            evidence = root / "captures" / "scan.jsonl"
+            evidence.write_text(json.dumps(advertisement_record()) + "\n")
+            async def offline_run(args, expected, codecs, recorder, *, driver, write_limit, mode,
+                                  driver_owns_timeout, prepare):
+                self.assertEqual((args.timeout, args.listen_seconds, write_limit), (30, 20, 4))
+                self.assertTrue(driver_owns_timeout)
+                prepare()  # The radio boundary calls this after confirmed scan stop.
+                first = display_frame(f.codecs, numeric(3, 100) + numeric(4, 80))
+                last = display_frame(f.codecs, message(852, numeric(1, -0.0)))
+                f.hooks.auth_chunks = [await f.encrypt_raw(first), await f.encrypt_raw(last)]
+                # Expire only the receive-only deadline at its next loop turn.
+                budgets = []
+                def deadline(seconds):
+                    budgets.append(seconds)
+                    return asyncio.timeout(0 if len(budgets) == 5 else None)
+                result = await driver(write=f.write, receive=f.receive, emit=recorder.emit,
+                                      generate=f.generate, phase_timeout=deadline)
+                self.assertEqual(budgets, [30, 30, 30, 30, 20])
+                recorder.emit("session_end", **result, telemetry_available=False, app_verified=False)
+            original = type7_auth.run, type7_auth.private_user_id, type7_auth.load_session_primitives, sys.argv
+            type7_auth.run = offline_run
+            type7_auth.private_user_id = lambda: f.user_id
+            type7_auth.load_session_primitives = lambda _: f.codecs
+            sys.argv = ["ecoflow-sample", "--device", "SELECTED-ID", "--evidence", "captures/scan.jsonl",
+                        "--upstream", os.environ["ECOFLOW_TEST_UPSTREAM"]]
+            terminal = io.StringIO()
+            try:
+                with redirect_stdout(terminal):
+                    type7_auth.sample_main()
+            finally:
+                type7_auth.run, type7_auth.private_user_id, type7_auth.load_session_primitives, sys.argv = original
+            summary = terminal.getvalue().splitlines()[-1]
+            self.assertIn("C1.usb_pow=-0.0W", summary)
+            self.assertIn("total.pow_in_sum_w=unknown", summary)
+            self.assertIn("total.pow_out_sum_w=unknown", summary)
+            self.assertNotIn("100.0W", summary)
+            self.assertEqual(len(f.writes), 4)
+            outputs = list((root / "captures").glob("port-sample-*.jsonl"))
+            self.assertEqual(len(outputs), 1)

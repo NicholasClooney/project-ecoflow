@@ -12,9 +12,9 @@ import sys
 import warnings
 from types import SimpleNamespace
 
-from capture import Capture, default_path, positive_seconds, utc_now
+from capture import Capture, default_path, positive_seconds, private_sample_paths, utc_now
 from discovery import phase
-from display import candidate_power
+from display import PORT_FIELDS, TOTAL_FIELDS, candidate_power
 from soc import candidate_soc
 from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run, run_discovery
 from upstream import UPSTREAM_COMMIT, load_session_primitives
@@ -244,23 +244,49 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                 power_candidates=power_candidates)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Offline by default; bounded P511 Type7 encrypted diagnostic")
+def power_summary(frame):
+    """Only the last candidate frame; never carry stale values across frames."""
+    if frame is None:
+        return "Power summary: no candidate power frame; totals and ports are unknown."
+    readings = {(item.get("port", "total"), item["field"]): item for item in frame["readings"]}
+    keys = [("total", field) for field in TOTAL_FIELDS.values()]
+    keys.extend((port, "usb_pow") for port in PORT_FIELDS.values())
+    values = []
+    for port, field in keys:
+        item = readings.get((port, field))
+        value = f"{item['value']!r}W" if item is not None else "unknown"
+        values.append(f"{port}.{field}={value}")
+    return (f"Last power frame {frame['frame_timestamp_utc']} frame={frame['frame_sequence']}: "
+            f"P521 candidate/unverified; P511 mapping and port directions unknown; {' '.join(values)}")
+
+
+def main(*, sample=False):
+    parser = argparse.ArgumentParser(description=(
+        "Sample the evidenced P511 once with owned-account authentication; --check is offline"
+        if sample else "Offline by default; bounded P511 Type7 encrypted diagnostic"))
     parser.add_argument("--device", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--upstream", required=True, help=f"Operator checkout at {UPSTREAM_COMMIT}")
-    parser.add_argument("--execute-session", action="store_true", help="Explicit live mode; stop after auth-status by default")
-    parser.add_argument("--execute-discovery", action="store_true", help="Scan selected evidence identity only; no connection or account prompt")
-    parser.add_argument("--authenticate-owned-account", action="store_true", help="Prompt locally for your existing device-bound User ID")
-    parser.add_argument("--timeout", type=positive_seconds, default=20, help="Independent ready/start/discovery/connect/subscribe/handshake-stage budget, maximum 30 seconds")
-    parser.add_argument("--listen-seconds", type=positive_seconds, default=5, help="Receive-only window after explicit authentication")
+    if sample:
+        parser.add_argument("--check", action="store_true", help="Validate local evidence and pinned upstream only; no prompt or Bluetooth")
+    else:
+        parser.add_argument("--execute-session", action="store_true", help="Explicit live mode; stop after auth-status by default")
+        parser.add_argument("--execute-discovery", action="store_true", help="Scan selected evidence identity only; no connection or account prompt")
+        parser.add_argument("--authenticate-owned-account", action="store_true", help="Prompt locally for your existing device-bound User ID after discovery and confirmed scan stop")
+    parser.add_argument("--timeout", type=positive_seconds, default=30 if sample else 20, help="Independent ready/start/discovery/connect/subscribe/handshake-stage budget, maximum 30 seconds")
+    parser.add_argument("--listen-seconds", type=positive_seconds, default=20 if sample else 5, help="Receive-only window after explicit authentication")
     parser.add_argument("--output")
     args = parser.parse_args()
+    if sample:
+        args.execute_session = args.authenticate_owned_account = not args.check
+        args.execute_discovery = False
     if args.execute_discovery and (args.execute_session or args.authenticate_owned_account):
         parser.error("--execute-discovery cannot be combined with session/authentication")
     if args.timeout > 30 or args.listen_seconds > 30:
         parser.error("Use timeout <=30 and listen-seconds <=30 (independent budgets)")
     try:
+        if sample:
+            args.evidence, args.output = private_sample_paths(args.evidence, args.output)
         expected = identity_from_capture(args.evidence, args.device)
         codecs = load_session_primitives(args.upstream)
         import ecdsa  # noqa: F401
@@ -268,16 +294,21 @@ def main():
             print("Offline session primitives validated; no identity prompt, Bluetooth or account network access.")
             return
         reject_wire_debug_logging()
-        user_id = private_user_id() if args.authenticate_owned_account else None
+        user_id = None
+        def prepare():
+            nonlocal user_id
+            if args.authenticate_owned_account:
+                user_id = private_user_id()
         async def driver(**kwargs):
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
                                            listen_seconds=args.listen_seconds, phase_seconds=args.timeout, **kwargs)
         path = args.output or default_path("type7-session")
         candidate_count = 0
         power_count = 0
+        last_power = None
         with Capture(path) as log:
             def emit(event, **fields):
-                nonlocal candidate_count, power_count
+                nonlocal candidate_count, power_count, last_power
                 row = log.emit(event, **fields)
                 if event == "phase":
                     duration = f" ({fields['duration_s']:.3f}s)" if "duration_s" in fields else ""
@@ -292,6 +323,7 @@ def main():
                     print(f"{row['timestamp_utc']} candidate/unverified cms_batt_soc={fields['value']:g}%", flush=True)
                 elif event == "power_candidate":
                     power_count += 1
+                    last_power = fields
                     values = " ".join(
                         f"{item.get('port', 'total')}.{item['field']}={item['value']!r}{item['unit']}"
                         for item in fields["readings"])
@@ -305,8 +337,9 @@ def main():
                     asyncio.run(run_discovery(args, expected, recorder))
                 else:
                     asyncio.run(run(args, expected, codecs, recorder, driver=driver,
-                                    write_limit=4 if user_id is not None else 3,
-                                    mode="p511_type7_encrypted_diagnostic", driver_owns_timeout=True))
+                                    write_limit=4 if args.authenticate_owned_account else 3,
+                                    mode="p511_type7_encrypted_diagnostic", driver_owns_timeout=True,
+                                    prepare=prepare))
             except KeyboardInterrupt:
                 log.emit("session_end", status="interrupted", authenticated=False)
                 raise SystemExit(130)
@@ -318,8 +351,13 @@ def main():
             print("Selected target rediscovered and scan stopped; no connection or authentication.")
         else:
             print(f"Bounded diagnostic completed; SOC candidates: {candidate_count}; power candidate frames: {power_count}. Telemetry remains unverified.")
+            print(power_summary(last_power))
     except (OSError, ValueError, ImportError, EOFError, getpass.GetPassWarning):
         parser.exit(1, "Private preflight failed; check local evidence, dependencies, logging configuration and identity input.\n")
+
+
+def sample_main():
+    main(sample=True)
 
 
 if __name__ == "__main__":

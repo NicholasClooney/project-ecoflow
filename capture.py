@@ -52,3 +52,20 @@ class Capture:
 
 def default_path(prefix):
     return Path("captures") / (prefix + "-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + ".jsonl")
+
+
+def private_sample_paths(evidence, output=None):
+    """Keep the stable sampler's input/output directly in private captures/."""
+    root = Path.cwd() / "captures"
+    if root.is_symlink():
+        raise ValueError("captures must be a local directory, not a symlink")
+    source = Path(evidence)
+    target = Path(output) if output else default_path("port-sample")
+    if (source.is_symlink() or not source.is_file()
+            or source.resolve().parent != root.resolve()
+            or target.resolve().parent != root.resolve()):
+        raise ValueError("Copy the selected evidence into captures; keep output there too")
+    root.mkdir(mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    source.chmod(0o600)
+    return source, target

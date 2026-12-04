@@ -33,7 +33,8 @@ uv run python scan.py --seconds 15
 
 Or use `python3.13 -m venv .venv`, activate it, and `python -m pip install -e .`.
 Installed entry points include `ecoflow-scan`, `ecoflow-probe`, `ecoflow-inspect`,
-`ecoflow-type7`, and `ecoflow-type7-session` (the last two require the optional extra).
+`ecoflow-type7`, `ecoflow-type7-session`, and `ecoflow-sample` (these three require
+the optional `type7` extra).
 `uv.lock` records the environment used for offline checks.
 
 On macOS, grant Bluetooth access to the application hosting Python/your terminal
@@ -41,6 +42,53 @@ in **System Settings → Privacy & Security → Bluetooth**. The first attempt m
 prompt. A denied permission must be changed in Settings; this program cannot
 re-request it. CoreBluetooth uses a UUID local to the scanning Mac, not the
 device's MAC address. No explicit `pair()` is used.
+
+## One-shot owned-account sampler
+
+From the project root, install the reviewed dependencies once with
+`uv sync --python 3.13 --extra type7`. Keep your local `ha-ef-ble` checkout at
+`fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1`; supply its location explicitly via
+`--upstream`. No runtime source is copied to a temporary launcher.
+
+Copy the already selected scan evidence into the Git-ignored local directory
+(replace the source path; do not overwrite an earlier capture):
+
+```sh
+mkdir -m 700 -p captures
+chmod 700 captures
+(umask 077; set -C; cat '/path/to/existing/scan.jsonl' > captures/selected-scan.jsonl)
+```
+
+Record fresh official-App readings, keep the physical loads stable, then close
+the App to release BLE. This one command strictly rediscovers the existing Mac
+UUID, confirms scanning stopped, prompts for the existing bound account ID with
+hidden input, authenticates once and listens without further writes for 20 seconds:
+
+```sh
+uv run --extra type7 ecoflow-sample --device 'EXISTING-MAC-UUID' --evidence captures/selected-scan.jsonl --upstream '/path/to/pinned/ha-ef-ble'
+```
+
+Add `--check` for offline validation with no scan, connection or ID prompt.
+After installation, `.venv/bin/ecoflow-sample` accepts the same arguments.
+`--timeout` defaults to 30 seconds per phase; `--listen-seconds` defaults to 20.
+An absent target fails before the ID prompt. The same discovered device is reused
+for connection; there is no second scan or automatic retry.
+
+Input and raw output must be files directly under this project's `captures/`.
+The sampler tightens the directory to `0700` and input to `0600`; output uses a
+new timestamped `0600` file by default. `--output captures/NEW-name.jsonl` is an
+optional override. ID, keys and decrypted whole packets are never persisted.
+Real-time phases and candidates are followed by a summary of the **last power
+candidate frame**: totals and P521 port W values, retaining signs and `-0.0`,
+with missing fields shown as `unknown`. It does not carry older values forward.
+P511 mapping and port directions remain unknown; these are unverified candidates,
+not confirmed telemetry. Reopen the App only after cleanup to record fresh
+bracketing readings. Authentication remains four fixed writes, with no control,
+configuration or time sync.
+
+Two earlier operator runs produced signed port/total candidates; their
+[sanitized evidence and limits](validation/2026-12-04-p511-port-sampling.md)
+are separate from this new entry point's offline validation.
 
 ## Inspect the selected device
 
@@ -433,9 +481,10 @@ uv run python type7_auth.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
   --output '/path/to/private/NEW-soc-trial.jsonl'
 ```
 
-1. At the hidden ID prompt (before any Bluetooth operation), obtain a freshly
-   updated SOC in the official iPhone App and record that value and time. Close
-   the App to release BLE. A stale/cached screen does not count.
+1. Before launching the command, obtain a freshly updated SOC in the official
+   iPhone App and record that value and time. Close the App to release BLE.
+   A stale/cached screen does not count. The ID prompt follows strict discovery
+   and confirmed scan stop.
 2. Enter the trusted device-bound ID privately at the terminal. Let the single
    login and five-second receive window finish. Do not reopen the App mid-run.
 3. After successful cleanup/exit, reopen the App, wait for a fresh device update,
@@ -565,7 +614,7 @@ The encrypted CLI prints the phase and aggregate summary to stderr. A
 the selected target was not observed in that window; it does not identify why
 the target was absent or justify relaxing the identity check.
 
-1. While stopped at the hidden prompt, record fresh official-App SOC, total
+1. Before launching the command, record fresh official-App SOC, total
    input/output and any displayed per-port W/V/A, each with UTC, device/firmware,
    and the actual physical cables/loads. An App field that is not displayed is
    unknown, not zero. Keep the setup stable and close the App to free BLE.

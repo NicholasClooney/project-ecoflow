@@ -175,7 +175,8 @@ class Inbox:
 
 async def session(expected, log, *, discover, open_client, codecs, generate, timeout,
                   driver=None, write_limit=1, mode="p511_type7_key_exchange",
-                  discovery_owns_timeout=False, driver_owns_timeout=False, phase_seconds=None):
+                  discovery_owns_timeout=False, driver_owns_timeout=False, phase_seconds=None,
+                  prepare=None):
     log.emit("session_start", mode=mode, upstream_commit=UPSTREAM_COMMIT,
              authenticated=False, firmware_source="user_report_6.1.0.1_not_verified")
     def bounded(name):
@@ -186,6 +187,10 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
         device, fresh = await discover(expected.device_id)
     if parse_identity(fresh) != expected:
         raise ValueError("Fresh advertisement differs from the selected evidence identity")
+    # Discovery has confirmed stop before returning. Ask for owned credentials
+    # only now, while no scan or connection is active; reuse this same device.
+    if prepare is not None:
+        prepare()
     inbox = Inbox()
     closing = False
     matching = False
@@ -338,7 +343,7 @@ async def run_discovery(args, expected, log):
 
 
 async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
-              mode="p511_type7_key_exchange", driver_owns_timeout=False):
+              mode="p511_type7_key_exchange", driver_owns_timeout=False, prepare=None):
     BleakClient, BleakScanner = reviewed_bleak()
 
     async def discover(identifier):
@@ -353,7 +358,7 @@ async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
                   generate=generate_exchange, timeout=lambda: asyncio.timeout(args.timeout),
                   driver=driver, write_limit=write_limit, mode=mode,
                   discovery_owns_timeout=True, driver_owns_timeout=driver_owns_timeout,
-                  phase_seconds=args.timeout)
+                  phase_seconds=args.timeout, prepare=prepare)
 
 
 def main():
