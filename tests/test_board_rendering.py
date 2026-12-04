@@ -24,6 +24,27 @@ def frame(state, now=10, *, color=True, recording=False, width=80):
 
 
 class StatusRendering(unittest.TestCase):
+    def test_web_status_is_dim_above_both_shortcuts_and_wraps_inside_the_panel(self):
+        state = live_state()
+        url = 'Web: http://127.0.0.1:8473/'
+        for debug in [False, True]:
+            state.debug_visible = debug
+            for width in [1, 12, 32, 80, 100]:
+                for color in [False, True]:
+                    with self.subTest(debug=debug, width=width, color=color):
+                        text = render_board(state, now=10, width=width, color=color, status_line=url)
+                        plain = ANSI.sub('', text)
+                        suffix = url + 'r record · d ' + ('board' if debug else 'debug') + 'q / Esc quit · Ctrl-C exit'
+                        self.assertTrue(''.join(plain.split()).endswith(''.join(suffix.split())))
+                        self.assertTrue(all(len(line) <= width for line in plain.splitlines()))
+                        if color:
+                            # Both URL and shortcuts use the renderer's same dim span.
+                            url_cells = Terminal.cells(render_board(state, now=10, width=100,
+                                                       color=True, status_line=url).splitlines()[-3])
+                            self.assertEqual(url_cells, [(character, '2') for character in url])
+                        else:
+                            self.assertNotIn('\033', text)
+
     def test_live_changes_only_green_dot_every_two_seconds_with_a_four_second_period(self):
         state = live_state()
         frames = [frame(state, instant) for instant in [10, 11.5, 12, 13.5, 14]]

@@ -248,6 +248,12 @@ class WebLifecycleFlows(unittest.IsolatedAsyncioTestCase):
             try:
                 await drawn.wait()
                 await get(port)
+                lines = terminal.previous
+                self.assertEqual(lines[-3:], [
+                    f'\033[2mWeb: http://127.0.0.1:{port}/\033[0m',
+                    '\033[2mr record · d debug\033[0m',
+                    '\033[2mq / Esc quit · Ctrl-C exit\033[0m',
+                ])
                 os.write(master, b"q")
                 await asyncio.wait_for(task, 2)
                 self.assertTrue(cleaned.is_set())

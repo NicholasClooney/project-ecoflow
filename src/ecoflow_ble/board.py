@@ -149,8 +149,6 @@ class Terminal:
         return min(self.fixed_width, columns) if self.fixed_width else columns
 
     def draw(self, text):
-        if self.status_line:
-            text = textwrap.fill(self.status_line, width=self.width) + "\n" + text
         lines = text.rstrip().splitlines()
         columns = max(1, self.terminal_width())
         resized = self.active and columns != self.columns
@@ -375,7 +373,8 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
 
     def draw():
         terminal.draw(render(state, now=now(), width=terminal.width,
-                             color=terminal.color, recording=recording_active))
+                             color=terminal.color, recording=recording_active,
+                             status_line=terminal.status_line))
 
     async def refresh():
         # A pre-auth frame would remain above the hidden prompt and move our

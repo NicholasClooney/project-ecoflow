@@ -289,7 +289,7 @@ def _debug_rows(state, *, now, width):
 
 
 def render_board(state: BoardState, *, now: float, width: int, color: bool,
-                 recording: bool | None = None) -> str:
+                 recording: bool | None = None, status_line: str | None = None) -> str:
     """Return a frame without cursor movement, terminal I/O or a trailing newline.
 
     At 74+ columns include per-port V/A; at 44+ pair C1/C2 and C3/C4.
@@ -358,6 +358,8 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         indicator,
         recorder,
     ]))
+    if status_line:
+        rows.append([(status_line, "dim")])
     rows.append([("r record · d " + ("board" if state.debug_visible else "debug"), "dim")])
     rows.append([("q / Esc quit · Ctrl-C exit", "dim")])
     return "\n".join(line for row in rows for line in _fit(row, width, color))
