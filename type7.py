@@ -337,7 +337,8 @@ async def run_discovery(args, expected, log):
     """Explicit scan-only path: no client, account identity or protocol writes."""
     _, scanner = reviewed_bleak()
     log.emit("session_start", mode="p511_discovery_only", authenticated=False)
-    await discover_selected(expected, make_scanner=scanner, seconds=args.timeout, emit=log.emit)
+    await discover_selected(expected, make_scanner=scanner, seconds=args.timeout, emit=log.emit,
+                            parse_record=parse_identity)
     log.emit("session_end", status="target_discovered", authenticated=False,
              telemetry_available=False, app_verified=False)
 
@@ -348,7 +349,7 @@ async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
 
     async def discover(identifier):
         return await discover_selected(expected, make_scanner=BleakScanner,
-                                       seconds=args.timeout, emit=log.emit)
+                                       seconds=args.timeout, emit=log.emit, parse_record=parse_identity)
 
     def open_client(device, disconnected):
         return corebluetooth_client(device, disconnected, make_client=BleakClient,

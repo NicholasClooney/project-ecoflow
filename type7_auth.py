@@ -213,14 +213,15 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
         status, _ = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
         emit("protocol_stage", status="auth_status_observed", authenticated=False,
              bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
+        # This is the only status layout exercised by the pinned upstream auth
+        # test. Account mode fails in this phase before the identity request;
+        # status-only mode still reports unknown layouts without interpreting them.
+        if user_id is not None and status != b"\x01\x00":
+            raise ValueError("Unreviewed auth-status layout; account identity was not sent")
 
     if user_id is None:
         return dict(status="auth_status_only", authenticated=False)
 
-    # This is the only status layout exercised by the pinned upstream auth test.
-    # Its binding semantics are not inferred. Changed layouts stop before identity.
-    if status != b"\x01\x00":
-        raise ValueError("Unreviewed auth-status layout; account identity was not sent")
     # Start a fresh matching window for the new request, then keep this same
     # parser through receive-only capture. A following frame can start in the
     # notification containing the auth reply and finish in a later notification.

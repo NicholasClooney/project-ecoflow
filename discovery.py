@@ -28,9 +28,12 @@ async def phase(name, *, seconds, emit, timeout=asyncio.timeout, now=time.monoto
 
 
 async def discover_selected(expected, *, make_scanner, seconds, emit, cleanup_seconds=5,
-                            timeout=asyncio.timeout, now=time.monotonic):
+                            timeout=asyncio.timeout, now=time.monotonic, parse_record=None):
     # Imported lazily to keep type7's public session helpers usable offline.
     from type7 import TARGET_NAME, finish_cleanup, parse_identity
+    # A direct type7.py invocation owns __main__.Identity. Use its parser so
+    # dataclass equality compares instances of the same class, not two imports.
+    parse_record = parse_record or parse_identity
 
     ready = asyncio.Event()
     result = None
@@ -56,7 +59,7 @@ async def discover_selected(expected, *, make_scanner, seconds, emit, cleanup_se
                 return
             counts["selected_name_seen"] = True
             record = advertisement(device, data)
-            if parse_identity(record) != expected:
+            if parse_record(record) != expected:
                 raise ValueError("Fresh advertisement differs from selected identity")
             counts["identity_matched"] = True
             result = device, record

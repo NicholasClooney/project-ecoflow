@@ -447,6 +447,23 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                     await self.operation(f, authenticate=True)
                 self.assertEqual(len(f.writes), count)
 
+    async def test_unknown_account_status_fails_auth_status_phase_after_three_writes(self):
+        for authenticate in [True, False]:
+            with self.subTest(authenticate=authenticate):
+                f = self.fixture("unknown_status")
+                if authenticate:
+                    with self.assertRaises(ValueError):
+                        await self.operation(f, authenticate=True)
+                else:
+                    result = await self.operation(f, authenticate=False)
+                    self.assertEqual(result["status"], "auth_status_only")
+                self.assertEqual(f.writes, ["public_key", "key_info", "auth_status"])
+                phases = [r for r in f.records if r["event"] == "phase" and r["phase"] == "auth_status"]
+                self.assertEqual(phases[-1]["status"], "failed" if authenticate else "completed")
+                if authenticate:
+                    self.assertEqual(phases[-1]["error_type"], "ValueError")
+                self.assertFalse(any(r.get("authenticated") for r in f.records))
+
     async def test_rejected_identity_stops_without_retry_and_no_other_data_confirms_auth(self):
         for scenario in ["rejected", "stale_auth_then_rejected", "late_rejection"]:
             with self.subTest(scenario=scenario):
