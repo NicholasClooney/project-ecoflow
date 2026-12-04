@@ -1,7 +1,8 @@
 """Strict P521 DisplayPropertyUpload candidates; P511 meanings are unverified.
 
-Only allowlisted finite float32 and uint32 values leave this module. No abs(), scaling,
-rounding, physical-port assignment or direction inference is applied.
+Candidate values are allowlisted finite float32/uint32 scalars. Diagnostics expose
+validated routes, structural metadata and reviewed scalar encodings only. No abs(),
+scaling, rounding, physical-port assignment or direction inference is applied.
 """
 
 import math
@@ -66,13 +67,19 @@ def wire_fields(payload):
         yield field, wire_type, data
 
 
-def display_payload(raw, codecs):
-    """Require exact V19 route, length, both CRCs, then undo sequence-byte XOR."""
-    if (not 20 <= len(raw) <= 4096 or raw[:2] != b"\xaa\x13"
-            or raw[12:18] != DISPLAY_ROUTE
+def validated_route(raw, codecs):
+    """Read routing bytes only after validating a supported V3/V19 envelope."""
+    if (not 20 <= len(raw) <= 4096 or raw[:2] not in (b"\xaa\x03", b"\xaa\x13")
             or len(raw) != 20 + int.from_bytes(raw[2:4], "little")
             or codecs.crc8(raw[:4]) != raw[4]
             or codecs.crc16(raw[:-2]) != int.from_bytes(raw[-2:], "little")):
+        return None
+    return raw[12:18]
+
+
+def display_payload(raw, codecs):
+    """Require exact V19 route, length, both CRCs, then undo sequence-byte XOR."""
+    if validated_route(raw, codecs) != DISPLAY_ROUTE or raw[1] != 0x13:
         return None
     return bytes(byte ^ raw[6] for byte in raw[18:-2])
 
@@ -199,11 +206,13 @@ def diagnostic_observation(raw, codecs):
     No full header, frame, unknown value or nested container escapes. Nested
     leaves retain their own original tag/value bytes and a numeric parent path;
     the original enclosing length is deliberately not retained as an encoding.
-    Authentication-command frames are excluded even when malformed.
+    Validated authentication-command frames are excluded. Unrecognized or
+    damaged envelopes expose only unavailable routing and the byte count.
     """
-    if len(raw) > 16 and raw[16] == 0x35:
+    route_bytes = validated_route(raw, codecs)
+    if route_bytes is not None and route_bytes[4] == 0x35:
         return None
-    route = raw[12:18].hex(":").upper() if len(raw) >= 18 else "unavailable"
+    route = route_bytes.hex(":").upper() if route_bytes is not None else "unavailable"
     observation = dict(authenticated=True, route=route, length=len(raw),
                        recognized_route=route == DISPLAY_ROUTE_TEXT,
                        parse_failure=False, recordable=False,

@@ -229,7 +229,8 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         rows = [row['observation'] for row in f.records if row['event'] == 'board_diagnostic']
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(row['parse_failure'] and not row['recordable'] for row in rows))
-        self.assertEqual([row['recognized_route'] for row in rows], [True, False])
+        self.assertEqual([row['recognized_route'] for row in rows], [False, False])
+        self.assertEqual([row['route'] for row in rows], ['unavailable', '02:21:01:00:FE:16'])
         self.assertTrue(all(row['retained_fields'] == [] for row in rows))
         self.assertNotIn(b"PRIVATE".hex(), json.dumps(rows))
 

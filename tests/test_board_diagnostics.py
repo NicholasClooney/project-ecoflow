@@ -6,7 +6,10 @@ import os
 from pathlib import Path
 import unittest
 
-from ecoflow_ble.board_diagnostics import BoardDiagnostics, diagnostic_record
+from ecoflow_ble.board_diagnostics import (
+    BoardDiagnostics, diagnostic_record, MAX_ROUTE_GROUPS, MAX_FIELD_GROUPS,
+    MAX_FIELDS_PER_OBSERVATION, MAX_RATE_SAMPLES,
+)
 from ecoflow_ble.board_recording import BoardRecorder
 from ecoflow_ble.board_view import BoardState
 from ecoflow_ble.display import DISPLAY_ROUTE_TEXT, diagnostic_observation
@@ -50,6 +53,70 @@ class StatisticsFlows(unittest.TestCase):
         stats.observe(dict(observation, user_id='private'), received_at=19)
         stats.observe(observation, received_at=float('nan'))
         self.assertEqual(stats.snapshot(now=19)['received'], 6)
+
+
+    def test_group_caps_keep_existing_counts_and_report_excess_occurrences(self):
+        stats = BoardDiagnostics()
+        empty = dict(authenticated=True, route=DISPLAY_ROUTE_TEXT, length=20,
+                     recognized_route=True, parse_failure=False, recordable=True,
+                     retained_fields=[], unknown_fields=[])
+        for number in range(MAX_ROUTE_GROUPS + 2):
+            stats.observe(dict(empty, route=f'02:21:01:00:AA:{number:02X}',
+                               recognized_route=False, parse_failure=True, recordable=False), received_at=10)
+        stats.observe(dict(empty, route='02:21:01:00:AA:00',
+                           recognized_route=False, parse_failure=True, recordable=False), received_at=11)
+        for number in range(MAX_FIELD_GROUPS + 2):
+            stats.observe(dict(empty, length=30, unknown_fields=[
+                dict(field_number=1000 + number, wire_type=0, length=1)]), received_at=12)
+        stats.observe(dict(empty, length=30, unknown_fields=[
+            dict(field_number=1000, wire_type=0, length=1)]), received_at=13)
+        result = stats.snapshot(now=13)
+        self.assertEqual(len(result['unknown_routes']), MAX_ROUTE_GROUPS)
+        self.assertEqual(len(result['unknown_fields']), MAX_FIELD_GROUPS)
+        self.assertEqual(result['unknown_routes'][0]['count'], 2)
+        self.assertEqual(result['unknown_fields'][0]['count'], 2)
+        self.assertEqual(result['unknown_fields'][0]['last_seen_at'], 13)
+        self.assertEqual(result['received'], MAX_ROUTE_GROUPS + MAX_FIELD_GROUPS + 6)
+        self.assertEqual(result['overflow'], dict(route_observations=2, field_observations=2,
+                                                 field_entries=0, rate_samples=0))
+        result['overflow']['field_observations'] = -1
+        self.assertEqual(stats.snapshot(now=13)['overflow']['field_observations'], 2)
+
+    def test_large_field_batch_processes_bounded_prefix_and_preserves_receive_totals(self):
+        stats = BoardDiagnostics()
+        prefix = [dict(field_number=1000 + number, wire_type=0, length=1)
+                  for number in range(MAX_FIELDS_PER_OBSERVATION)]
+        # An arbitrary large tail is never inspected, copied or retained by stats.
+        observation = dict(authenticated=True, route=DISPLAY_ROUTE_TEXT, length=4096,
+                           recognized_route=True, parse_failure=False, recordable=True,
+                           retained_fields=[], unknown_fields=prefix + [object()] * 100_000)
+        stats.observe(observation, received_at=10)
+        result = stats.snapshot(now=10)
+        self.assertEqual(result['received'], 1)
+        self.assertEqual(result['rate_hz'], .2)
+        self.assertEqual(len(result['unknown_fields']), MAX_FIELDS_PER_OBSERVATION)
+        self.assertEqual(result['overflow']['field_entries'], 100_000)
+        self.assertIsNone(diagnostic_record(observation))
+
+    def test_rate_capacity_reports_lower_bound_and_recovers_after_discarded_samples_expire(self):
+        stats = BoardDiagnostics()
+        observation = dict(authenticated=True, route=DISPLAY_ROUTE_TEXT, length=20,
+                           recognized_route=True, parse_failure=False, recordable=True,
+                           retained_fields=[], unknown_fields=[])
+        stats.observe(observation, received_at=9)
+        for _ in range(MAX_RATE_SAMPLES):
+            stats.observe(observation, received_at=10)
+        result = stats.snapshot(now=10)
+        self.assertEqual(result['received'], MAX_RATE_SAMPLES + 1)
+        self.assertEqual(result['rate_hz'], MAX_RATE_SAMPLES / 5)
+        self.assertEqual(result['overflow']['rate_samples'], 1)
+        self.assertTrue(result['rate_hz_is_lower_bound'])
+        self.assertFalse(stats.snapshot(now=14)['rate_hz_is_lower_bound'])
+        self.assertEqual(stats.snapshot(now=14)['rate_hz'], MAX_RATE_SAMPLES / 5)
+        self.assertEqual(stats.snapshot(now=15)['rate_hz'], 0)
+        stats.observe(observation, received_at=16)
+        self.assertEqual(stats.snapshot(now=16)['rate_hz'], .2)
+        self.assertEqual(stats.snapshot(now=16)['overflow']['rate_samples'], 1)
 
 
 @unittest.skipUnless(os.environ.get('ECOFLOW_TEST_UPSTREAM'), 'optional pinned checkout not supplied')
@@ -134,6 +201,87 @@ class SafeDiagnosticFlows(unittest.TestCase):
         for version in [3, 0x13]:
             self.assertIsNone(diagnostic_observation(display_frame(self.codecs, b'secret', version=version,
                                       route=bytes.fromhex('352101013586')), self.codecs))
+
+    def test_unvalidated_envelopes_expose_no_arbitrary_route_bytes(self):
+        marker = b'abcdefghijklmnopqr'
+        bad = [marker, marker[:12], b'', display_frame(self.codecs, b'', version=0x12)]
+        good = display_frame(self.codecs, numeric(3, 1))
+        for index in [0, 2, 4, 12, len(good) - 1]:
+            damaged = bytearray(good)
+            damaged[index] ^= 1
+            bad.append(bytes(damaged))
+        # A damaged authentication layout must not release its apparent route.
+        auth = display_frame(self.codecs, b'PRIVATE', route=bytes.fromhex('352101013586'))
+        bad.append(auth[:-1])
+        stats = BoardDiagnostics()
+        for raw in bad:
+            observation = diagnostic_observation(raw, self.codecs)
+            self.assertEqual(observation, dict(authenticated=True, route='unavailable', length=len(raw),
+                             recognized_route=False, parse_failure=True, recordable=False,
+                             unknown_fields=[], retained_fields=[]))
+            stats.observe(observation, received_at=10)
+        result = stats.snapshot(now=10)
+        self.assertEqual(result['received'], len(bad))
+        self.assertEqual(result['parse_failures'], len(bad))
+        self.assertEqual({row['route'] for row in result['unknown_routes']}, {'unavailable'})
+        self.assertNotIn(marker[12:].hex(':').upper(), json.dumps(result))
+        for version in [3, 0x13]:
+            observation = self.observe(b'PRIVATE', version=version, route=bytes.fromhex('02210100fe16'))
+            self.assertEqual(observation['route'], '02:21:01:00:FE:16')
+            self.assertFalse(observation['recordable'])
+            stats.observe(observation, received_at=11)
+        routes = stats.snapshot(now=11)['unknown_routes']
+        self.assertIn(dict(route='02:21:01:00:FE:16', length=27, count=2), routes)
+
+    def test_contradictory_record_lengths_and_withheld_reviewed_paths_never_reach_disk(self):
+        original = self.observe(numeric(3, 1))
+        bad = [dict(original, length=20), dict(original, unknown_fields=[
+            dict(field_number=3, wire_type=5, length=3)])]
+        for field, parent in [(3, None), (262, None), (281, None), (852, None), (1, 852), (3, 857)]:
+            row = dict(field_number=field, wire_type=5, length=4)
+            if parent is not None:
+                row['parent_field_number'] = parent
+            bad.append(dict(original, length=100, unknown_fields=[row]))
+        for wire, lengths in [(0, [0, 11]), (1, [0, 7, 9]), (5, [0, 3, 5])]:
+            for length in lengths:
+                bad.append(dict(original, length=100, unknown_fields=[
+                    dict(field_number=392, wire_type=wire, length=length)]))
+        with project():
+            with BoardRecorder(BoardState()) as recorder:
+                recorder.start('captures/consistency.jsonl')
+                for observation in bad:
+                    recorder.emit('board_diagnostic', observation=observation)
+                recorder.emit('board_diagnostic', observation=original)
+            rows = [json.loads(line) for line in Path('captures/consistency.jsonl').read_text().splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['original_frame_length'], 25)
+
+    def test_maximum_valid_field_batch_records_all_metadata_but_bounds_statistical_work(self):
+        observation = self.observe((varint(9 << 3) + b'\x00') * 2038)
+        self.assertEqual(observation['length'], 4096)
+        self.assertEqual(len(diagnostic_record(observation)['withheld_fields']), 2038)
+        stats = BoardDiagnostics()
+        stats.observe(observation, received_at=10)
+        result = stats.snapshot(now=10)
+        self.assertEqual(result['received'], 1)
+        self.assertEqual(result['unknown_fields'][0]['count'], MAX_FIELDS_PER_OBSERVATION)
+        self.assertEqual(result['overflow']['field_entries'], 2038 - MAX_FIELDS_PER_OBSERVATION)
+
+    def test_minimum_frame_budget_covers_tags_varints_and_nested_length_prefix_boundaries(self):
+        payloads = [numeric(3, 1), message(852, numeric(1, 1)),
+                    message(852, numeric(1, 1) + message(99, b'x' * 120)),
+                    message(852, message(99, b'')), message(392, b'x' * 128),
+                    message(392, b'x' * 4072),
+                    varint(1000 << 3) + b'\x01',
+                    varint(1000 << 3) + varint((1 << 64) - 1),
+                    varint((1000 << 3) | 1) + b'12345678', numeric(1000, 2)]
+        for payload in payloads:
+            observation = self.observe(payload)
+            self.assertTrue(observation['recordable'])
+            self.assertIsNotNone(diagnostic_record(observation))
+            self.assertIsNone(diagnostic_record(dict(observation, length=observation['length'] - 1)))
+        # An empty reviewed container is omitted, so this is only a minimum budget.
+        self.assertIsNotNone(diagnostic_record(self.observe(numeric(3, 1) + message(852, b''))))
 
     def test_recording_revalidates_encodings_and_metadata_before_writing_private_jsonl(self):
         observation = self.observe(numeric(3, -5) + message(852, numeric(1, 3) + message(99, b'PRIVATE'))
