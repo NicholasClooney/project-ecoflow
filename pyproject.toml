@@ -20,4 +20,4 @@ ecoflow-type7 = "type7:main"
 ecoflow-type7-session = "type7_auth:main"
 
 [tool.setuptools]
-py-modules = ["scan", "probe", "protocol", "capture", "type7", "type7_auth", "soc", "upstream"]
+py-modules = ["scan", "probe", "protocol", "capture", "type7", "type7_auth", "soc", "display", "upstream"]

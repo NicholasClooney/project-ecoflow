@@ -286,8 +286,8 @@ Wire notifications are saved in exclusive 0600 UTC JSONL. Keys, IV, sRand, seed,
 User ID and decrypted whole packets are never logged or saved, before or after
 authentication. Unknown decrypted payloads may contain private information even
 when their command set is not `35`. Only stage, routing/command and length
-metadata is recorded, with the sole post-authentication numeric exception below.
-Additional numeric fields require separate evidence and an explicit recording
+metadata is recorded, with the post-authentication SOC and power/port numeric allowlists below.
+Fields outside those allowlists require separate evidence and an explicit recording
 allowlist. Original wire evidence remains
 private. Saved ciphertext cannot be decrypted later without the deliberately
 unsaved session keys. The parser keeps partial frames across the transition from
@@ -387,12 +387,13 @@ The BLE CLI itself continues to make no account API calls or password prompts.
 ### Single SOC candidate and shortest App comparison
 
 After the matching owned-account `35:86 / 00` reply, the receiver can extract
-only `cms_batt_soc` as a **candidate/unverified** value. It requires the exact
+`cms_batt_soc` as a **candidate/unverified** value on its existing SOC path.
+The separate power/port candidate path is described below. It requires the exact
 captured P521 DisplayPropertyUpload route `02 → 21`, `dsrc=1`, `ddst=0`, `FE:15`,
 version `0x13`, exact length, header CRC8 and trailing CRC16. Payload XOR uses
 `seq[0]`, as in the
 [pinned P521 parser and captured fixture](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/tests/eflib/test_rapid_pro_320.py#L12).
-Only protobuf field **262**, wire type **5** (little-endian float32), is read,
+The SOC path reads only protobuf field **262**, wire type **5** (little-endian float32),
 following
 [DisplayPropertyUpload.cms_batt_soc](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/proto/dev_apl_comm.proto#L2159).
 The original P521 fixture yields 88%; this is not evidence that P511 uses the
@@ -457,11 +458,112 @@ capture. Keep `candidate/unverified`, `verified: false`, `app_verified: false`
 and `telemetry_available: false` unchanged in runtime output; this historical
 comparison does not certify future samples.
 
+### Passive total-power and port candidates
+
+The same authenticated session also records an explicit, **unverified P521
+candidate** allowlist from `DisplayPropertyUpload`. This is source-supported
+parsing, not a P511 hardware validation. It shares the SOC path's exact V19
+route, size limit, length, CRC8/CRC16 and sequence-byte XOR checks. No telemetry
+request, ACK, configuration, time update or control write is added.
+
+| Candidate label | Protobuf field | Candidate values / units from P521 |
+| --- | --- | --- |
+| `pow_in_sum_w` | 3, wire 5 | Total input W |
+| `pow_out_sum_w` | 4, wire 5 | Total output W |
+| `C1` | 852, wire 2 | `usb_pow` #1 W, `usb_vol` #2 V, `usb_amp` #3 A |
+| `C2` | 856, wire 2 | Same three optional float32 values |
+| `C3` | 853, wire 2 | Same three optional float32 values |
+| `C4` | 854, wire 2 | Same three optional float32 values |
+| `A1` | 855, wire 2 | Same three optional float32 values |
+| `Pogo` | 857, wire 2 | Same three optional float32 values |
+
+Nested numeric fields use wire 5 (little-endian float32). Definitions and labels
+come from the fixed
+[DisplayPropertyUpload / UsbRealDisplayInfo schema](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/proto/dev_apl_comm.proto)
+and
+[P521 device mapping](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/custom_components/ef_ble/eflib/devices/rapid_pro_320.py).
+Unlike the upstream P521 display, this recorder does **not** apply `abs()` or
+rounding: JSONL preserves the decoded float32 including negative values and
+`-0.0`. No P511 multiplier, sign/direction meaning, physical port count, or
+mapping of `C1` to the built-in cable is assumed. W/V/A are candidate P521 unit
+labels. A nonzero voltage or zero power does not establish flow direction.
+
+One `power_candidate` event contains only present readings from one frame,
+each with its field number, optional subfield/port label, signed `value` and
+candidate `unit`. Missing numbers/ports are omitted; an empty port message does
+not become three zeroes. Nothing is carried forward from previous frames. All
+readings share `frame_timestamp_utc` (local decoding observation time),
+`frame_sequence` (zero-based candidate-frame ordinal in this session), and
+`device_sequence` (little-endian V19 sequence). SOC emitted from that same frame
+carries the same three fields. These are not device measurement timestamps or
+App times. The usual JSONL UTC, elapsed time and event sequence remain present.
+The metadata stays `evidence_model: P521`, `p511_mapping: unverified`,
+`verified: false`, and `app_verified: false`.
+
+The power path validates the entire outer message and every allowlisted nested
+port message. A duplicate allowlisted field (including an empty repeated port),
+wrong wire type, truncated/oversized wire value, malformed message, NaN or
+infinity rejects the **whole power candidate**, never leaving partial readings.
+SOC, if present, must also be unique, wire 5 and within 0..100 for that power
+candidate. Finite power/voltage/current values are kept without imposing a
+speculative P511 range. Unknown fields are boundary-checked and skipped without
+saving their contents. The existing independent SOC-only parser and its behavior
+remain available; power-field rejection does not retroactively invalidate an
+otherwise valid SOC-only reading. Authentication failure cannot emit either
+candidate. Empty/invalid power results explicitly finish with
+`power candidate frames: 0`; this means no candidate, not zero watts.
+
+After review and a live-test instruction, use the existing account tool only if
+the operator needs their account ID; there is no new login or launcher. The
+operator supplies the number privately at the original hidden prompt, with no
+assumption that an ID is cached. Prepare one stable physical setup and this
+single authenticated receive-only session on the user's Mac:
+
+```sh
+uv sync --python 3.13 --extra type7
+uv run python type7_auth.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
+  --evidence '/path/to/private/scan.jsonl' \
+  --upstream '/path/to/pinned/ha-ef-ble' \
+  --execute-session --authenticate-owned-account --timeout 30 --listen-seconds 20 \
+  --output '/path/to/private/NEW-port-trial.jsonl'
+```
+
+The upstream checkout must be the fixed `fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1`.
+Use the already identified Mac UUID and matching private scan evidence; do not
+search private history for them or substitute another device. The output path
+must be new. The 30-second exchange deadline includes authentication and the
+20-second receive window, so a slow handshake may end the attempt early; do not
+retry automatically. The default five-second window remains unchanged for
+existing callers. No hours-long monitoring is introduced.
+
+1. While stopped at the hidden prompt, record fresh official-App SOC, total
+   input/output and any displayed per-port W/V/A, each with UTC, device/firmware,
+   and the actual physical cables/loads. An App field that is not displayed is
+   unknown, not zero. Keep the setup stable and close the App to free BLE.
+2. Enter the account's numeric ID only in the hidden prompt. One authentication
+   captures all candidate fields the device voluntarily sends. Do not reopen
+   the App during capture. No missing-field request is sent.
+3. After successful native disconnect and exit, reopen the App, wait for a fresh
+   update and record the same values with UTC again. Compare each candidate's
+   actual time and raw value with these bracketing readings. Preserve the gaps,
+   signs and missing fields; do not silently convert signs or round to a match.
+4. If testing a single physical output first, identify it in the notes without
+   assuming a candidate label. Testing other ports or an input state later is a
+   separate stable setup and comparison; one setup cannot validate all ports or
+   direction semantics. A same-session load change needs its own change time
+   and stable segment and does not provide a simultaneous App comparison.
+
+A successful command still reports `telemetry_available: false` and
+`app_verified: false`. No candidate, stale App data, unrecorded times or changing
+loads cannot establish a mapping. The P521 public fixture used in offline tests
+contains zero power/current and roughly -5.2 V on two ports; it provides no
+P511 loaded-power or physical-port evidence.
+
 ## Offline checks
 
 ```sh
 uv run python -m unittest discover -s tests -v
-uv run python -m compileall -q capture.py scan.py probe.py protocol.py
+uv run python -m compileall -q capture.py scan.py probe.py protocol.py display.py soc.py type7_auth.py
 uv run python scan.py --help
 uv run python probe.py --help
 ```

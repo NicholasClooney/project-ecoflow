@@ -3,6 +3,8 @@
 import asyncio
 import getpass
 import hashlib
+import io
+import math
 import json
 import os
 import subprocess
@@ -10,7 +12,7 @@ import sys
 import tempfile
 import unittest
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +22,7 @@ from type7_auth import encrypted_session, private_user_id, session_exchange, str
 from upstream import load_codecs, load_session_primitives
 from test_type7 import advertisement_record, unexpected, wire
 from test_soc import display_frame, soc_field
+from fixtures.display import message, numeric
 
 
 class IdentityInputTests(unittest.TestCase):
@@ -182,7 +185,8 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def operation(self, f, *, authenticate=False):
         return await encrypted_session(codecs=f.codecs, serial=f.serial, write=f.write, receive=f.receive,
                                        emit=f.emit, generate=f.generate,
-                                       user_id=f.user_id if authenticate else None, listen_seconds=0)
+                                       user_id=f.user_id if authenticate else None, listen_seconds=0,
+                                       now=lambda: "2026-12-04T16:00:00.123Z")
 
     async def test_no_identity_path_sends_exactly_three_whitelisted_requests_and_stops_unauthenticated(self):
         f = self.fixture()
@@ -195,7 +199,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         f = self.fixture("authenticated")
         result = await self.operation(f, authenticate=True)
         self.assertEqual(f.writes, ["public_key", "key_info", "auth_status", "owned_account_auth"])
-        self.assertEqual(result, dict(status="authenticated_capture_only", authenticated=True, soc_candidates=0))
+        self.assertEqual(result, dict(status="authenticated_capture_only", authenticated=True, soc_candidates=0, power_candidates=0))
         candidates = [r for r in f.records if r.get("candidate_p521_command")]
         self.assertTrue(candidates)
         self.assertTrue(all(not r["fields_verified"] and not r["app_verified"] for r in candidates))
@@ -239,6 +243,78 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(raw.hex(), text)
                     self.assertNotIn("hex", text)
                     self.assertEqual(len(f.writes), 4 if authenticate else 3)
+
+    async def test_power_frames_obey_auth_boundary_and_keep_same_frame_soc_time_and_missing_values(self):
+        for authenticate in [False, True]:
+            for split in [None, 1, 6, 17, -1]:
+                with self.subTest(authenticate=authenticate, split=split), tempfile.TemporaryDirectory() as directory:
+                    f = self.fixture()
+                    marker = b"private-port-content"
+                    payload = (soc_field(88) + numeric(3, 52.25) + numeric(4, -0.0)
+                               + message(856, numeric(1, -14.25) + numeric(2, -20.5)
+                                         + message(999, marker)) + message(999, marker))
+                    raw = display_frame(f.codecs, payload)
+                    data = await f.encrypt_raw(raw)
+                    # Three pre-auth copies must not appear as candidates.
+                    f.hooks.before_status = data
+                    f.hooks.before_auth = data + data
+                    # A later frame contains only one explicit zero; never carry values forward.
+                    second = await f.encrypt_raw(display_frame(f.codecs, message(852, numeric(3, 0))))
+                    chunks = [data] if split is None else [data[:split], data[split:]]
+                    f.hooks.auth_chunks = chunks + [second]
+                    path = Path(directory) / "capture.jsonl"
+                    with Capture(path) as capture:
+                        f.emit = capture.emit
+                        result = await self.operation(f, authenticate=authenticate)
+                    text = path.read_text()
+                    rows = [json.loads(line) for line in text.splitlines()]
+                    powers = [row for row in rows if row['event'] == 'power_candidate']
+                    self.assertEqual(len(powers), 2 if authenticate else 0)
+                    if authenticate:
+                        soc = next(row for row in rows if row['event'] == 'soc_candidate')
+                        first = powers[0]
+                        self.assertEqual(first['frame_sequence'], 0)
+                        self.assertEqual(powers[1]['frame_sequence'], 1)
+                        for key in ['frame_sequence', 'frame_timestamp_utc', 'device_sequence']:
+                            self.assertEqual(first[key], soc[key])
+                        self.assertEqual(first['device_sequence'], 0x056A)
+                        self.assertEqual(first['frame_timestamp_utc'], '2026-12-04T16:00:00.123Z')
+                        self.assertEqual(first['evidence_model'], 'P521')
+                        self.assertEqual(first['p511_mapping'], 'unverified')
+                        self.assertFalse(first['verified'])
+                        self.assertFalse(first['app_verified'])
+                        self.assertEqual(len(first['readings']), 4)
+                        self.assertEqual(math.copysign(1, first['readings'][1]['value']), -1)
+                        self.assertEqual(powers[1]['readings'], [dict(port='C1', field='usb_amp',
+                                         field_number=852, subfield_number=3, value=0.0, unit='A')])
+                        self.assertEqual(result['power_candidates'], 2)
+                    for secret in [marker.decode(), marker.hex(), raw.hex(), f.user_id, f.token.decode()]:
+                        self.assertNotIn(secret, text)
+                    self.assertEqual(len(f.writes), 4 if authenticate else 3)
+
+    async def test_rejected_auth_or_invalid_power_never_emits_power_and_storage_failure_stops(self):
+        for scenario in ['rejected', 'authenticated']:
+            f = self.fixture(scenario)
+            payload = numeric(3, 10)
+            if scenario == 'authenticated':
+                payload += message(852, numeric(1, float('nan')))
+            f.hooks.auth_chunks = [await f.encrypt_raw(display_frame(f.codecs, payload))]
+            if scenario == 'rejected':
+                with self.assertRaises(PermissionError):
+                    await self.operation(f, authenticate=True)
+            else:
+                self.assertEqual((await self.operation(f, authenticate=True))['power_candidates'], 0)
+            self.assertFalse(any(row['event'] == 'power_candidate' for row in f.records))
+            self.assertEqual(len(f.writes), 4)
+        f = self.fixture()
+        f.hooks.auth_chunks = [await f.encrypt_raw(display_frame(f.codecs, numeric(3, 10)))]
+        def failed_capture(event, **fields):
+            if event == 'power_candidate':
+                raise OSError('storage unavailable')
+        f.emit = failed_capture
+        with self.assertRaisesRegex(OSError, 'storage unavailable'):
+            await self.operation(f, authenticate=True)
+        self.assertEqual(len(f.writes), 4)
 
     async def test_rejected_identity_never_exposes_a_following_soc_candidate(self):
         f = self.fixture("rejected")
@@ -433,3 +509,45 @@ main()
             self.assertIn("Offline", result.stdout)
             self.assertNotIn("SYNTHETI", result.stdout + result.stderr)
             self.assertNotIn("SELECTED-ID", result.stdout + result.stderr)
+
+    def test_normal_cli_entry_records_power_and_reports_empty_capture_without_extra_writes(self):
+        import type7_auth
+        for has_power in [False, True]:
+            with self.subTest(has_power=has_power), tempfile.TemporaryDirectory() as directory:
+                f = self.fixture()
+                evidence = Path(directory) / 'scan.jsonl'
+                evidence.write_text(json.dumps(advertisement_record()) + '\n')
+                output = Path(directory) / 'capture.jsonl'
+                async def offline_run(args, expected, codecs, recorder, *, driver, write_limit, mode):
+                    self.assertEqual(write_limit, 4)
+                    if has_power:
+                        raw = display_frame(f.codecs, soc_field(88) + numeric(3, 52.25) + message(852, numeric(1, -0.0)))
+                        f.hooks.auth_chunks = [await f.encrypt_raw(raw)]
+                    result = await driver(write=f.write, receive=f.receive, emit=recorder.emit, generate=f.generate)
+                    recorder.emit('session_end', **result, telemetry_available=False, app_verified=False)
+                # Replace only the composition root's radio and private-input capabilities.
+                # Actual main, parsing, crypto, authentication, Capture and stdout still run.
+                original_run, original_prompt, original_load, original_argv = (
+                    type7_auth.run, type7_auth.private_user_id, type7_auth.load_session_primitives, sys.argv)
+                type7_auth.run = offline_run
+                type7_auth.private_user_id = lambda: f.user_id
+                type7_auth.load_session_primitives = lambda _: f.codecs
+                sys.argv = ['type7_auth.py', '--device', 'SELECTED-ID', '--evidence', str(evidence),
+                            '--upstream', os.environ['ECOFLOW_TEST_UPSTREAM'], '--execute-session',
+                            '--authenticate-owned-account', '--listen-seconds', '0.000001', '--output', str(output)]
+                terminal = io.StringIO()
+                try:
+                    with redirect_stdout(terminal):
+                        type7_auth.main()
+                finally:
+                    type7_auth.run, type7_auth.private_user_id, type7_auth.load_session_primitives, sys.argv = (
+                        original_run, original_prompt, original_load, original_argv)
+                self.assertIn(f'power candidate frames: {int(has_power)}', terminal.getvalue())
+                self.assertIn(f'SOC candidates: {int(has_power)}', terminal.getvalue())
+                if has_power:
+                    self.assertIn('P521 candidate/unverified total.pow_in_sum_w=52.25W C1.usb_pow=-0.0W', terminal.getvalue())
+                rows = [json.loads(line) for line in output.read_text().splitlines()]
+                self.assertEqual(len([r for r in rows if r['event'] == 'power_candidate']), int(has_power))
+                self.assertFalse(rows[-1]['app_verified'])
+                self.assertFalse(rows[-1]['telemetry_available'])
+                self.assertEqual(len(f.writes), 4)

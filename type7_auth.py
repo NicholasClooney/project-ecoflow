@@ -12,7 +12,8 @@ import sys
 import warnings
 from types import SimpleNamespace
 
-from capture import Capture, default_path, positive_seconds
+from capture import Capture, default_path, positive_seconds, utc_now
+from display import candidate_power
 from soc import candidate_soc
 from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run
 from upstream import UPSTREAM_COMMIT, load_session_primitives
@@ -61,7 +62,7 @@ def strict_packet(raw, codecs):
 
 
 async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=None,
-                            listen_seconds=5, generate=None):
+                            listen_seconds=5, generate=None, now=utc_now):
     """Three fixed writes without identity, four with explicit owned identity.
 
     Authentication succeeds ONLY on the matching 35:86 response with payload 00.
@@ -79,6 +80,8 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     encryption = None
     authenticated = False
     soc_candidates = 0
+    power_candidates = 0
+    frame_sequence = 0
 
     async def send(stage):
         nonlocal sent
@@ -110,19 +113,33 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                     return payload
                 emit("unknown_frame", stage="handshake", plaintext_saved=False)
 
-    def record_soc(raw):
-        nonlocal soc_candidates
+    def record_candidates(raw):
+        nonlocal soc_candidates, power_candidates, frame_sequence
         if not authenticated:
             return
         value = candidate_soc(raw, codecs)
+        readings = candidate_power(raw, codecs)
+        if value is None and readings is None:
+            return
+        # A shared timestamp/ordinal joins SOC and power from this frame only;
+        # it is local observation time, not a device clock or App timestamp.
+        frame = dict(frame_timestamp_utc=now(), frame_sequence=frame_sequence,
+                     device_sequence=int.from_bytes(raw[6:10], "little"))
+        frame_sequence += 1
         if value is not None:
             emit("soc_candidate", field="cms_batt_soc", value=value, unit="percent",
                  status="candidate", verified=False, app_verified=False, authenticated=True,
-                 evidence_model="P521", field_number=262, wire_type=5)
+                 evidence_model="P521", field_number=262, wire_type=5, **frame)
             soc_candidates += 1
+        if readings is not None:
+            emit("power_candidate", readings=readings, status="candidate",
+                 verified=False, app_verified=False, authenticated=True,
+                 evidence_model="P521", p511_mapping="unverified",
+                 value_encoding="signed_raw_float32", **frame)
+            power_candidates += 1
 
     def observe(raw, packet):
-        record_soc(raw)
+        record_candidates(raw)
         if packet is None:
             # Could be an unrecognized authentication layout. Do not persist it.
             emit("unknown_frame", stage="decrypted", bytes=len(raw), plaintext_saved=False)
@@ -209,7 +226,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     authenticated = True
     emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
     for raw in following:
-        record_soc(raw)
+        record_candidates(raw)
 
     deadline = asyncio.timeout(listen_seconds)
     try:
@@ -219,7 +236,8 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     except TimeoutError:
         if not deadline.expired():
             raise
-    return dict(status="authenticated_capture_only", authenticated=True, soc_candidates=soc_candidates)
+    return dict(status="authenticated_capture_only", authenticated=True, soc_candidates=soc_candidates,
+                power_candidates=power_candidates)
 
 
 def main():
@@ -249,13 +267,21 @@ def main():
                                            listen_seconds=args.listen_seconds, **kwargs)
         path = args.output or default_path("type7-session")
         candidate_count = 0
+        power_count = 0
         with Capture(path) as log:
             def emit(event, **fields):
-                nonlocal candidate_count
+                nonlocal candidate_count, power_count
                 row = log.emit(event, **fields)
                 if event == "soc_candidate":
                     candidate_count += 1
                     print(f"{row['timestamp_utc']} candidate/unverified cms_batt_soc={fields['value']:g}%", flush=True)
+                elif event == "power_candidate":
+                    power_count += 1
+                    values = " ".join(
+                        f"{item.get('port', 'total')}.{item['field']}={item['value']!r}{item['unit']}"
+                        for item in fields["readings"])
+                    print(f"{fields['frame_timestamp_utc']} frame={fields['frame_sequence']} "
+                          f"P521 candidate/unverified {values}", flush=True)
                 return row
             recorder = SimpleNamespace(emit=emit)
             print(f"Private evidence: {path}", file=sys.stderr)
@@ -270,7 +296,7 @@ def main():
                 log.emit("error", error_type=type(exc).__name__, authenticated=False)
                 print(f"Session stopped ({type(exc).__name__}); no telemetry validation.", file=sys.stderr)
                 raise SystemExit(1)
-        print(f"Bounded diagnostic completed; SOC candidates: {candidate_count}. Telemetry remains unverified.")
+        print(f"Bounded diagnostic completed; SOC candidates: {candidate_count}; power candidate frames: {power_count}. Telemetry remains unverified.")
     except (OSError, ValueError, ImportError, EOFError, getpass.GetPassWarning):
         parser.exit(1, "Private preflight failed; check local evidence, dependencies, logging configuration and identity input.\n")
 
