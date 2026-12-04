@@ -7,9 +7,9 @@ A small Python CLI for inspecting an EcoFlow RAPID Pro **20,000mAh / 230W**
 advertisements and inventories GATT with the default commands. Optional,
 explicitly invoked P511/Type7 diagnostics support a public-key exchange and
 a separately gated encrypted session for the exact locally evidenced candidate.
-The public-key exchange succeeded in one hardware trial; the new key-info,
-auth-status and owned-account stages have only offline tests. None provides
-verified proprietary telemetry. The only implemented telemetry
+The public-key exchange and no-account key-info/auth-status path each succeeded
+in a hardware trial. Owned-account authentication and the optional SOC candidate
+have only offline tests. None provides verified proprietary telemetry. The only implemented telemetry
 profile is the Bluetooth standard Battery
 Service, if the selected device exposes a single readable Battery Level.
 That profile supplies integer SOC only; it does not supply input/output power
@@ -215,8 +215,10 @@ mapping also remain specific to its 320W adapter; none are assumed for P511.
 ## Optional encrypted Type7 diagnostic (offline implementation)
 
 The early public-key-only implementation completed one P511 hardware trial
-on 2026-12-04, with a validated ECDH reply and confirmed native disconnect.
-That evidence does not validate any later stage. The command below is offline:
+on 2026-12-04. The later no-account trial completed all three stages,
+with a two-byte status matching the reviewed layout and confirmed native
+disconnect. Neither trial authenticated an account or verified telemetry. The
+command below is offline:
 
 ```sh
 uv sync --python 3.13 --extra type7
@@ -271,12 +273,12 @@ The prior fingerprint, UUID, per-phase deadlines, capture health checks and
 confirmed CoreBluetooth cleanup remain in force.
 
 Wire notifications are saved in exclusive 0600 UTC JSONL. Keys, IV, sRand, seed,
-User ID and decrypted packet contents are never logged or saved, before or after
+User ID and decrypted whole packets are never logged or saved, before or after
 authentication. Unknown decrypted payloads may contain private information even
 when their command set is not `35`. Only stage, routing/command and length
-metadata is recorded; `02/FE:15` is only flagged as a P521 command candidate,
-with no field decoding or verification. Future numeric fields require separate
-evidence and an explicit recording allowlist. Original wire evidence remains
+metadata is recorded, with the sole post-authentication numeric exception below.
+Additional numeric fields require separate evidence and an explicit recording
+allowlist. Original wire evidence remains
 private. Saved ciphertext cannot be decrypted later without the deliberately
 unsaved session keys. The parser keeps partial frames across the transition from
 the auth reply to receive-only capture; later rejection checks use the full
@@ -305,6 +307,59 @@ that a shop ID matches the iPhone App's device-bound identity. Use only an
 independently trusted existing ID from the correct account/region; otherwise
 stop at the no-account auth-status diagnostic. This CLI does not fetch it or
 ask for a password, and no verified iPhone UI path is claimed.
+
+### Single SOC candidate and shortest App comparison
+
+After the matching owned-account `35:86 / 00` reply, the receiver can extract
+only `cms_batt_soc` as a **candidate/unverified** value. It requires the exact
+captured P521 DisplayPropertyUpload route `02 → 21`, `dsrc=1`, `ddst=0`, `FE:15`,
+version `0x13`, exact length, header CRC8 and trailing CRC16. Payload XOR uses
+`seq[0]`, as in the
+[pinned P521 parser and captured fixture](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/tests/eflib/test_rapid_pro_320.py#L12).
+Only protobuf field **262**, wire type **5** (little-endian float32), is read,
+following
+[DisplayPropertyUpload.cms_batt_soc](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/proto/dev_apl_comm.proto#L2159).
+The original P521 fixture yields 88%; this is not evidence that P511 uses the
+same layout or field meaning.
+
+The complete protobuf structure must be well formed. A missing, duplicate,
+wrong-wire-type, nonfinite or out-of-range value (outside 0..100) yields no
+candidate. Unrelated fields are skipped, never decoded or saved. Other routes,
+V3, sentinel/no-CRC variants and malformed packets remain unknown. There is no
+fallback, additional request, polling, control or automatic acknowledgement.
+Packets before the successful auth reply cannot produce a candidate, including
+packets earlier in the same notification. Coalesced or fragmented successors
+after that reply remain eligible.
+
+Only the allowed number and its metadata are written as `soc_candidate` with
+UTC, `verified: false` and `app_verified: false`. The terminal shows UTC and
+`candidate/unverified cms_batt_soc=…%`. A completed run with no eligible frames
+explicitly reports `SOC candidates: 0`; that count is **not** a 0% reading.
+
+After review and a separate live-test instruction, prepare this one-shot command
+in the approved runner context; enter no ID on the command line:
+
+```sh
+uv run python type7_auth.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
+  --evidence '/path/to/private/scan.jsonl' --upstream '/path/to/pinned/ha-ef-ble' \
+  --execute-session --authenticate-owned-account --timeout 20 --listen-seconds 5 \
+  --output '/path/to/private/NEW-soc-trial.jsonl'
+```
+
+1. At the hidden ID prompt (before any Bluetooth operation), obtain a freshly
+   updated SOC in the official iPhone App and record that value and time. Close
+   the App to release BLE. A stale/cached screen does not count.
+2. Enter the trusted device-bound ID privately at the terminal. Let the single
+   login and five-second receive window finish. Do not reopen the App mid-run.
+3. After successful cleanup/exit, reopen the App, wait for a fresh device update,
+   and record SOC and time again. Compare those readings with the candidate UTC
+   and value. This brackets the short capture; it is not simultaneous dual BLE
+   access. If the value changes, the times are not close, or either App reading
+   is stale, do not claim agreement. No candidate means no SOC comparison.
+
+The CLI never automatically marks a candidate verified. A report must retain
+the actual candidate and fresh App times/values, session success and the gap
+between observations. This remains a short trial, not hours-long capture.
 
 ## Offline checks
 

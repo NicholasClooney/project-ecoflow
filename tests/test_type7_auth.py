@@ -19,6 +19,7 @@ from type7 import NOTIFY, SERVICE, WRITE, parse_identity, session
 from type7_auth import encrypted_session, private_user_id, session_exchange, strict_packet, validate_user_id
 from upstream import load_codecs, load_session_primitives
 from test_type7 import advertisement_record, unexpected, wire
+from test_soc import display_frame, soc_field
 
 
 class IdentityInputTests(unittest.TestCase):
@@ -84,7 +85,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         session_key = hashlib.md5(b"table-fixture-16!" + srand).digest()
         active = codecs.encryption(session_key, initial.iv)
         queue, writes, records = asyncio.Queue(), [], []
-        hooks = SimpleNamespace(before_status=b"", auth_chunks=None)
+        hooks = SimpleNamespace(before_status=b"", before_auth=b"", auth_chunks=None)
         user_id, serial = "123456789", b"P511SYNTHETI0000"
         token = hashlib.md5(user_id.encode() + serial).hexdigest().upper().encode()
 
@@ -153,7 +154,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                         rejected = scenario in ("rejected", "stale_auth_then_rejected")
                         reply = await encrypted_reply(0x86, b"\x06" if rejected else b"\x00")
                         if hooks.auth_chunks is not None:
-                            queue.put_nowait(reply + hooks.auth_chunks[0])
+                            queue.put_nowait(hooks.before_auth + reply + hooks.auth_chunks[0])
                             for chunk in hooks.auth_chunks[1:]:
                                 queue.put_nowait(chunk)
                             return
@@ -174,6 +175,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                                write=write, receive=queue.get, queue=queue,
                                hooks=hooks, encrypted_reply=encrypted_reply,
                                encrypt_packet=codecs.assembler(active).encode,
+                               encrypt_raw=lambda raw: codecs.assembler(active).encode(SimpleNamespace(to_bytes=lambda: raw)),
                                emit=lambda event, **kw: records.append(dict(event=event, **kw)),
                                generate=lambda: (b"p" * 40, peer))
 
@@ -193,7 +195,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         f = self.fixture("authenticated")
         result = await self.operation(f, authenticate=True)
         self.assertEqual(f.writes, ["public_key", "key_info", "auth_status", "owned_account_auth"])
-        self.assertEqual(result, dict(status="authenticated_capture_only", authenticated=True))
+        self.assertEqual(result, dict(status="authenticated_capture_only", authenticated=True, soc_candidates=0))
         candidates = [r for r in f.records if r.get("candidate_p521_command")]
         self.assertTrue(candidates)
         self.assertTrue(all(not r["fields_verified"] and not r["app_verified"] for r in candidates))
@@ -201,6 +203,50 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         for secret in [f.user_id, f.token.decode(), f.token.hex(), f.srand.hex(), f.key.hex(), (b"v" * 16).hex()]:
             self.assertNotIn(secret, text)
         self.assertTrue(all(not r.get("hex") for r in f.records if r["event"] == "auth_frame"))
+
+    async def test_soc_is_only_recorded_after_success_and_never_persists_other_decrypted_fields(self):
+        for authenticate in [False, True]:
+            for split in [None, 1, 6, 17, -1]:
+                with self.subTest(authenticate=authenticate, split=split), tempfile.TemporaryDirectory() as directory:
+                    f = self.fixture()
+                    marker = b"private-content"
+                    # A length-delimited unrelated field is skipped, never emitted.
+                    raw = display_frame(f.codecs, soc_field(88) + b"\x0a\x0f" + marker)
+                    wire_data = await f.encrypt_raw(raw)
+                    f.hooks.before_status = wire_data
+                    f.hooks.before_auth = wire_data
+                    f.hooks.auth_chunks = [wire_data] if split is None else [wire_data[:split], wire_data[split:]]
+                    path = Path(directory) / "capture.jsonl"
+                    with Capture(path) as capture:
+                        f.emit = capture.emit
+                        result = await self.operation(f, authenticate=authenticate)
+                    text = path.read_text()
+                    rows = [json.loads(line) for line in text.splitlines()]
+                    candidates = [row for row in rows if row["event"] == "soc_candidate"]
+                    self.assertEqual(len(candidates), int(authenticate))
+                    if authenticate:
+                        candidate = candidates[0]
+                        self.assertEqual((candidate["field"], candidate["value"]), ("cms_batt_soc", 88.0))
+                        self.assertEqual(candidate["status"], "candidate")
+                        self.assertFalse(candidate["verified"])
+                        self.assertFalse(candidate["app_verified"])
+                        self.assertTrue(candidate["timestamp_utc"].endswith("Z"))
+                        auth_index = next(i for i, row in enumerate(rows) if row.get("status") == "owned_account_authenticated")
+                        self.assertGreater(rows.index(candidate), auth_index)
+                        self.assertEqual(result["soc_candidates"], 1)
+                    self.assertNotIn(marker.decode(), text)
+                    self.assertNotIn(marker.hex(), text)
+                    self.assertNotIn(raw.hex(), text)
+                    self.assertNotIn("hex", text)
+                    self.assertEqual(len(f.writes), 4 if authenticate else 3)
+
+    async def test_rejected_identity_never_exposes_a_following_soc_candidate(self):
+        f = self.fixture("rejected")
+        f.hooks.auth_chunks = [await f.encrypt_raw(display_frame(f.codecs, soc_field(88)))]
+        with self.assertRaises(PermissionError):
+            await self.operation(f, authenticate=True)
+        self.assertFalse(any(row["event"] == "soc_candidate" for row in f.records))
+        self.assertEqual(len(f.writes), 4)
 
     async def test_private_capture_never_persists_unknown_plaintext_before_or_after_authentication(self):
         marker = b"unreviewed-private-payload-marker"

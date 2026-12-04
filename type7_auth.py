@@ -10,8 +10,10 @@ import getpass
 import hashlib
 import sys
 import warnings
+from types import SimpleNamespace
 
 from capture import Capture, default_path, positive_seconds
+from soc import candidate_soc
 from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run
 from upstream import UPSTREAM_COMMIT, load_session_primitives
 
@@ -76,6 +78,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     sent = 0
     encryption = None
     authenticated = False
+    soc_candidates = 0
 
     async def send(stage):
         nonlocal sent
@@ -107,7 +110,19 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                     return payload
                 emit("unknown_frame", stage="handshake", plaintext_saved=False)
 
+    def record_soc(raw):
+        nonlocal soc_candidates
+        if not authenticated:
+            return
+        value = candidate_soc(raw, codecs)
+        if value is not None:
+            emit("soc_candidate", field="cms_batt_soc", value=value, unit="percent",
+                 status="candidate", verified=False, app_verified=False, authenticated=True,
+                 evidence_model="P521", field_number=262, wire_type=5)
+            soc_candidates += 1
+
     def observe(raw, packet):
+        record_soc(raw)
         if packet is None:
             # Could be an unrecognized authentication layout. Do not persist it.
             emit("unknown_frame", stage="decrypted", bytes=len(raw), plaintext_saved=False)
@@ -137,19 +152,22 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
             if packet is not None:
                 if authenticated and is_reply(packet, 0x86) and packet.payload != b"\x00":
                     raise PermissionError("Authentication was rejected during receive-only capture")
-                result.append(packet)
+            result.append((raw, packet))
         return result
 
     async def command_reply(command, frames):
         while True:
             found = []
-            for packet in await packets(frames):
-                if is_reply(packet, command):
-                    found.append(packet.payload)
+            batch = await packets(frames)
+            for index, (_, packet) in enumerate(batch):
+                if packet is not None and is_reply(packet, command):
+                    found.append((index, packet.payload))
             if found:
-                if any(value != found[0] for value in found):
+                if any(value != found[0][1] for _, value in found):
                     raise ValueError("Conflicting authentication replies")
-                return found[0]
+                # Metadata was already recorded for the whole batch. Only frames
+                # AFTER this reply may become candidates once auth is validated.
+                return found[0][1], [raw for raw, _ in batch[found[0][0] + 1:]]
 
     await send("public_key")
     reply = await simple_reply(1)
@@ -170,7 +188,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     emit("protocol_stage", status="session_key_derived", authenticated=False, secrets_saved=False)
 
     await send("auth_status")
-    status = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
+    status, _ = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
     emit("protocol_stage", status="auth_status_observed", authenticated=False,
          bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
     if user_id is None:
@@ -185,10 +203,13 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     # notification containing the auth reply and finish in a later notification.
     frames = ReplyFrames(codecs.crc16, frame_type=0x10)
     await send("owned_account_auth")
-    if await command_reply(0x86, frames) != b"\x00":
+    auth_reply, following = await command_reply(0x86, frames)
+    if auth_reply != b"\x00":
         raise PermissionError("Device rejected or did not recognize the owned identity")
     authenticated = True
     emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
+    for raw in following:
+        record_soc(raw)
 
     deadline = asyncio.timeout(listen_seconds)
     try:
@@ -198,7 +219,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     except TimeoutError:
         if not deadline.expired():
             raise
-    return dict(status="authenticated_capture_only", authenticated=True)
+    return dict(status="authenticated_capture_only", authenticated=True, soc_candidates=soc_candidates)
 
 
 def main():
@@ -227,10 +248,19 @@ def main():
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
                                            listen_seconds=args.listen_seconds, **kwargs)
         path = args.output or default_path("type7-session")
+        candidate_count = 0
         with Capture(path) as log:
+            def emit(event, **fields):
+                nonlocal candidate_count
+                row = log.emit(event, **fields)
+                if event == "soc_candidate":
+                    candidate_count += 1
+                    print(f"{row['timestamp_utc']} candidate/unverified cms_batt_soc={fields['value']:g}%", flush=True)
+                return row
+            recorder = SimpleNamespace(emit=emit)
             print(f"Private evidence: {path}", file=sys.stderr)
             try:
-                asyncio.run(run(args, expected, codecs, log, driver=driver,
+                asyncio.run(run(args, expected, codecs, recorder, driver=driver,
                                 write_limit=4 if user_id is not None else 3,
                                 mode="p511_type7_encrypted_diagnostic"))
             except KeyboardInterrupt:
@@ -240,7 +270,7 @@ def main():
                 log.emit("error", error_type=type(exc).__name__, authenticated=False)
                 print(f"Session stopped ({type(exc).__name__}); no telemetry validation.", file=sys.stderr)
                 raise SystemExit(1)
-        print("Bounded diagnostic completed; telemetry remains unverified.")
+        print(f"Bounded diagnostic completed; SOC candidates: {candidate_count}. Telemetry remains unverified.")
     except (OSError, ValueError, ImportError, EOFError, getpass.GetPassWarning):
         parser.exit(1, "Private preflight failed; check local evidence, dependencies, logging configuration and identity input.\n")
 
