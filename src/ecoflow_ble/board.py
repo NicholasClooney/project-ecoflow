@@ -317,6 +317,9 @@ def candidate_event(event, data):
 
 async def collect_board(operation, *, state, now=time.monotonic, record=None):
     """Collect one authenticated session independently of any UI, on this loop."""
+    from ecoflow_ble.board_diagnostics import BoardDiagnostics
+    if state.diagnostics is None:
+        state.diagnostics = BoardDiagnostics()
     cleanup_unconfirmed = False
 
     def emit(event, **data):
@@ -329,6 +332,18 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
         elif event == "phase" and data.get("status") in {"failed", "cancelled"}:
             # The protocol emits this before native cleanup, which may take time.
             state.set_connection("disconnected")
+        elif event == "connection_cleanup":
+            state.set_connection("disconnected")
+        if event == "board_diagnostic":
+            # This producer-only observation has its own strict validators.
+            # Never pass its retained encodings into display candidates or HTTP.
+            observation = data.get("observation")
+            if (state.connection == "connected" and set(data) == {"observation"}
+                    and type(observation) is dict and observation.get("authenticated") is True):
+                state.diagnostics.observe(observation, received_at=now())
+                if record is not None:
+                    record(event, observation=observation)
+            return
         candidate = candidate_event(event, data)
         if candidate is not None:
             state.observe(event, candidate, received_at=now())
@@ -374,7 +389,9 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
         while state.connection != "connected":
             await sleep(0.05)
         from ecoflow_ble.board_keys import wait_for_exit
-        await wait_for_exit(terminal.input, on_record=terminal.on_record)
+        def toggle_debug():
+            state.debug_visible = not state.debug_visible
+        await wait_for_exit(terminal.input, on_record=terminal.on_record, on_debug=toggle_debug)
 
     session = asyncio.create_task(collect_board(operation, state=state, now=now,
                                                record=record_candidate if record is not None else None))
@@ -495,6 +512,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                         help="Seconds per Live-dot brightness step (default: 2); does not change refresh or REC")
     parser.add_argument("--width", type=int, help="Override terminal width, including narrow offline demos")
     parser.add_argument("--output", help="First automatic recording destination only; r restarts in a new UTC-named file")
+    parser.add_argument("--record", action="store_true", help="Start private recording automatically; r toggles recording")
     parser.add_argument("--once", action="store_true", help="With --demo, print one frame even on an interactive TTY")
     args = parser.parse_args(argv)
     if args.timeout > 30 or (args.width is not None and args.width < 1):
@@ -532,7 +550,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
             try:
                 with BoardRecorder(state) as recorder:
                     terminal.on_record = recorder.toggle
-                    if args.output:
+                    if args.record or args.output:
                         recorder.start(args.output)
                     asyncio.run(present(simulate, state=state, render=render_demo, terminal=terminal, record=recorder.emit))
             except KeyboardInterrupt:
@@ -601,7 +619,8 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
 
         async def driver(**kwargs):
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
-                                           listen_seconds=None, phase_seconds=args.timeout, **kwargs)
+                                           listen_seconds=None, phase_seconds=args.timeout,
+                                           telemetry_diagnostics=True, **kwargs)
 
         async def operation(emit):
             try:
@@ -617,8 +636,8 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
             if terminal is not None:
                 terminal.on_record = recorder.toggle
             def start_recording():
-                if args.output:
-                    recorder.start(path)
+                if args.record or args.output:
+                    recorder.start(path if args.output else None)
             async def execute():
                 nonlocal runner_task
                 runner_task = asyncio.current_task()
