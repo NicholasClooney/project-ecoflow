@@ -17,6 +17,10 @@ _TOTALS = ("pow_in_sum_w", "pow_out_sum_w")
 _PORT_FIELDS = ("usb_pow", "usb_vol", "usb_amp")
 _BATTERY_FIELDS = ("cms_chg_dsg_state", "cms_max_chg_soc")
 _COLORS = {"in": "36", "out": "38;5;214", "good": "32", "dim": "2"}
+_COLORS["gray"] = "38;5;244"
+for _level, _brightness in enumerate((100, 145, 190, 235)):
+    _COLORS[f"live_{_level}"] = f"38;2;45;{_brightness};75"
+    _COLORS[f"rec_{_level}"] = f"38;2;{_brightness};50;50"
 
 
 class _Sample(NamedTuple):
@@ -200,7 +204,8 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
     battery = snapshot["battery"]
     soc, status, limit = (battery[key] for key in
                           ("soc_percent", "state_code", "charge_limit_percent"))
-    status_text = {1: "Discharging (1)", 2: "Charging (2)"}.get(status)
+    # State 0 is a local unplugged-device observation, not an official enum.
+    status_text = {0: "Idle (0)", 1: "Discharging (1)", 2: "Charging (2)"}.get(status)
     if status_text is None:
         status_text = "—" if status is None else f"Unknown ({status})"
     status_style = "good" if status == 2 else "out" if status == 1 else "dim"
@@ -232,12 +237,20 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         rows.extend(port_row(port) for port in _PORTS)
     connection, freshness = snapshot["connection"], snapshot["freshness"]
     age_seconds = snapshot["sample_age_seconds"]
-    age = "—" if age_seconds is None else f"{age_seconds:.1f}s"
+    pulse = int((1 - math.cos(math.pi * (now % 2))) * 1.5 + 0.5)
+    if freshness == "live":
+        indicator = [("●", f"live_{int(now) % 2}"), (" Live", "good")]
+    elif connection == "disconnected":
+        indicator = [("Disconnected", "dim")]
+    elif freshness == "stale":
+        indicator = [(f"Stale · {int(age_seconds)}s", "dim")]
+    else:
+        indicator = [("Waiting", "dim")]
+    recorder = ([("●", f"rec_{pulse}"), (" REC on", "")] if snapshot["recording"]
+                else [("●", "gray"), (" REC off", "dim")])
     rows.append(_join([
-        [(connection, "good" if connection == "connected" else "dim")],
-        [(freshness, "good" if freshness == "live" else "dim")],
-        [(f"sample {age} ago", "dim")],
-        [("REC on" if snapshot["recording"] else "REC off", "")],
-        [("Ctrl-C exit", "dim")],
+        indicator,
+        recorder,
     ]))
+    rows.append([("q / Esc quit · Ctrl-C exit", "dim")])
     return "\n".join(line for row in rows for line in _fit(row, width, color))

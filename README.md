@@ -72,7 +72,7 @@ uv run --extra type7 ecoflow-board --check
 uv run --extra type7 ecoflow-board
 ```
 
-The board authenticates once and receives until Ctrl-C or disconnection, with
+The board authenticates once and receives until `q`, Esc, Ctrl-C or disconnection, with
 no automatic reconnect. Demo/check never access Bluetooth or Keychain. Live
 mode reuses the unique evidenced device and stores the first hidden numeric
 account ID in macOS Keychain, service `private-keychain-service-redacted`, account
@@ -81,6 +81,7 @@ and exit; `--temporary-id` prompts without accessing Keychain. Real Keychain
 authorization is verified on your first use. `--output captures/NEW.jsonl`
 optionally records private allowlisted candidates; IDs and keys are excluded.
 `NO_COLOR=1` disables color; redirected output is plain text.
+Interactive demo accepts the same exit keys; add `--once` for a single frame.
 
 The other installed commands are `ecoflow-type7` (public-key diagnostic),
 `ecoflow-type7-session` (encrypted diagnostic), and `ecoflow-account` (local

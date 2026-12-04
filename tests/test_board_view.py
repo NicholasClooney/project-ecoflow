@@ -1,17 +1,11 @@
-"""User-visible board flows, runnable directly before the package migration."""
+"""User-visible flows against the installed board package."""
 
-import importlib.util
 import json
-from pathlib import Path
 import re
 import unittest
 
 
-_SPEC = importlib.util.spec_from_file_location(
-    "board_view", Path(__file__).resolve().parents[1] / "src/ecoflow_ble/board_view.py")
-_VIEW = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_VIEW)
-BoardState, render_board = _VIEW.BoardState, _VIEW.render_board
+from ecoflow_ble.board_view import BoardState, render_board
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -39,7 +33,7 @@ class BoardViewTests(unittest.TestCase):
         text = render(self.state)
         for expected in ("Battery —%", "Limit —%", "IN — W", "OUT — W",
                          "C1 — — W", "C2 — — W", "C3 — — W", "C4 — — W",
-                         "waiting", "sample — ago", "REC off", "Ctrl-C exit"):
+                         "Waiting", "REC off", "Ctrl-C exit"):
             self.assertIn(expected, text)
         self.assertNotIn("0.0", text)
         self.assertNotIn("Charging", text)
@@ -61,7 +55,7 @@ class BoardViewTests(unittest.TestCase):
         text = render(self.state, now=11, recording=True)
         for expected in ("Battery 79.5%", "Charging (2)", "Limit 80%", "IN 60.0 W",
                          "OUT 30.0 W", "C2 IN 59.7 W", "20.0 V", "3.0 A",
-                         "C3 OUT 29.7 W", "connected", "live", "sample 1.0s ago", "REC on"):
+                         "C3 OUT 29.7 W", "Live", "REC on"):
             self.assertIn(expected, text)
         self.assertRegex(text, r"C1[^\n]+C2")
         self.assertRegex(text, r"C3[^\n]+C4")
@@ -92,7 +86,7 @@ class BoardViewTests(unittest.TestCase):
 
     def test_state_enum_is_reported_without_net_power_or_limit_inference(self):
         for number, label in ((1, "Discharging (1)"), (2, "Charging (2)"),
-                              (0, "Unknown (0)"), (99, "Unknown (99)")):
+                              (0, "Idle (0)"), (99, "Unknown (99)")):
             with self.subTest(state=number):
                 observe(self.state, "battery_candidate", readings=[
                     {"field": "cms_chg_dsg_state", "value": number},
@@ -100,6 +94,16 @@ class BoardViewTests(unittest.TestCase):
                 ])
                 observe(self.state, "soc_candidate", value=80)
                 self.assertIn(label, render(self.state))
+
+    def test_idle_requires_a_present_fresh_zero_state_code(self):
+        self.assertNotIn("Idle", render(self.state))
+        self.assertIsNone(self.state.snapshot(now=10)["battery"]["state_code"])
+        observe(self.state, "battery_candidate", readings=[{"field": "cms_chg_dsg_state", "value": 0}])
+        self.assertIn("Idle (0)", render(self.state))
+        self.assertEqual(self.state.snapshot(now=10)["battery"]["state_code"], 0)
+        observe(self.state, "battery_candidate", at=16, readings=[])
+        self.assertNotIn("Idle", render(self.state, now=16))
+        self.assertIsNone(self.state.snapshot(now=16)["battery"]["state_code"])
 
     def test_sparse_updates_expire_each_field_without_hiding_new_fields(self):
         observe(self.state, "soc_candidate", value=70)
@@ -114,25 +118,25 @@ class BoardViewTests(unittest.TestCase):
         self.assertIn("C1 — — W", text)
         self.assertIn("2.0 A", text)
         self.assertIn("C2 OUT 12.0 W", text)
-        self.assertIn("sample 2.0s ago", text)
-        self.assertIn("live", text)
+        self.assertNotIn("sample", text)
+        self.assertIn("Live", text)
         stale = render(self.state, now=20)
-        self.assertIn("stale", stale)
-        self.assertNotIn("live", stale)
+        self.assertIn("Stale", stale)
+        self.assertNotIn("Live", stale)
         self.assertIn("C2 — — W", stale)
-        self.assertIn("sample 6.0s ago", stale)
+        self.assertIn("Stale · 6s", stale)
 
     def test_disconnect_hides_live_values_immediately_and_reconnect_needs_new_data(self):
         power(self.state, C2=50)
         self.assertIn("C2 IN 50.0 W", render(self.state))
         self.state.set_connection("disconnected")
         text = render(self.state, now=10.1)
-        self.assertIn("disconnected", text)
-        self.assertIn("offline", text)
-        self.assertNotIn("live", text)
+        self.assertIn("Disconnected", text)
+        self.assertNotIn("Live", text)
+        self.assertNotIn("Live", text)
         self.assertNotIn("50.0", text)
         self.state.set_connection("connecting")
-        self.assertIn("connecting", render(self.state))
+        self.assertIn("Waiting", render(self.state))
         self.state.set_connection("connected")
         self.assertNotIn("50.0", render(self.state))
         power(self.state, at=11, C2=30)
@@ -155,8 +159,8 @@ class BoardViewTests(unittest.TestCase):
         ]:
             observe(self.state, event, 14, **data)
         text = render(self.state, now=16)
-        self.assertIn("stale", text)
-        self.assertIn("sample 6.0s ago", text)
+        self.assertIn("Stale", text)
+        self.assertIn("Stale · 6s", text)
         self.assertIn("C1 — — W", text)
         self.assertIn("Battery —%", text)
 
@@ -167,7 +171,7 @@ class BoardViewTests(unittest.TestCase):
         text = render(self.state, now=13)
         self.assertIn("C2 IN 30.0 W", text)
         self.assertIn("Battery 75.0%", text)
-        self.assertIn("sample 1.0s ago", text)
+        self.assertNotIn("sample", text)
 
     def test_malformed_inputs_cannot_print_control_codes_or_refresh_samples(self):
         for status in ("connected\x1b[2J", "", None):
@@ -183,8 +187,8 @@ class BoardViewTests(unittest.TestCase):
             {"field": "cms_chg_dsg_state", "value": -1},
             {"field": "cms_chg_dsg_state", "value": 2 ** 32},
         ])
-        self.assertIn("waiting", render(self.state))
-        self.assertIn("sample — ago", render(self.state))
+        self.assertIn("Waiting", render(self.state))
+        self.assertNotIn("sample", render(self.state))
         with self.assertRaises(ValueError):
             render(self.state, now=float("nan"))
 
@@ -231,7 +235,7 @@ class BoardViewTests(unittest.TestCase):
         text = render(self.state, now=11, recording=True)
         for expected in ("Battery 73.5%", "Unknown (99)", "Limit 80%", "IN 60.0 W",
                          "OUT 30.0 W", "C2 IN 60.0 W", "20.0 V", "3.0 A",
-                         "C3 OUT 30.0 W", "C4 IDLE 0.0 W", "sample 1.0s ago", "REC on"):
+                         "C3 OUT 30.0 W", "C4 IDLE 0.0 W", "Live", "REC on"):
             self.assertIn(expected, text)
 
     def test_snapshot_containers_are_independent_of_each_other_and_future_state(self):
@@ -267,7 +271,7 @@ class BoardViewTests(unittest.TestCase):
         self.assertEqual(expired["sample_age_seconds"], 6.0)
         self.assertIsNone(expired["ports"]["C2"]["watts"])
         self.assertIsNone(expired["ports"]["C2"]["direction"])
-        self.assertIn("stale", render(self.state, now=20))
+        self.assertIn("Stale", render(self.state, now=20))
 
     def test_snapshot_waiting_and_disconnect_never_expose_old_readings(self):
         initial = self.state.snapshot(now=10)

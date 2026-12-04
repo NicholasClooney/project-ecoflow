@@ -17,3 +17,5 @@ certify future samples. Private captures and design drafts are not included.
   operator-run captures and the later repository sampler checkpoint.
 - [Python package migration](2026-12-04-python-package.md): offline tests,
   installed entry points and wheel/sdist boundaries.
+- [Live board observation](2026-12-04-live-board.md): local unplugged-device
+  state `0` observation and its display limits.

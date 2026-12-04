@@ -61,7 +61,7 @@ class InterruptFlows(unittest.TestCase):
         original_echo = termios.tcgetattr(slave)[3] & termios.ECHO
         child = subprocess.Popen([sys.executable, "-c", SCRIPT, scenario],
                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-                                 env=dict(os.environ, TERM="xterm-256color", PYTHONPATH=os.pathsep.join(sys.path)))
+                                 env=dict({k: v for k, v in os.environ.items() if k != "NO_COLOR"}, TERM="xterm-256color", PYTHONPATH=os.pathsep.join(sys.path)))
         transcript = bytearray()
         def read_until(marker):
             deadline = time.monotonic() + 5
@@ -131,4 +131,4 @@ class InterruptFlows(unittest.TestCase):
                 self.assertNotIn("PRIVATE-ERROR-CONTENT", output)
                 self.assertNotIn("Task exception was never retrieved", output)
                 self.assertEqual("cleanup was not confirmed" in output, expected == 1)
-                self.assertIn("\033[?25h", output)
+                self.assertNotIn("Waiting", output)

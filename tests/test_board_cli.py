@@ -98,6 +98,7 @@ class BoardPresentationFlows(unittest.IsolatedAsyncioTestCase):
                     output.isatty = lambda: True
                     async def operation(emit):
                         try:
+                            emit("protocol_stage", status="owned_account_authenticated")
                             started.set()
                             await asyncio.Event().wait()
                         finally:
@@ -205,6 +206,7 @@ class BoardPresentationFlows(unittest.IsolatedAsyncioTestCase):
         cleaned = []
         async def operation(emit):
             try:
+                emit("protocol_stage", status="owned_account_authenticated")
                 await asyncio.Event().wait()
             finally:
                 cleaned.append(True)

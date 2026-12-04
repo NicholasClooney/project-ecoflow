@@ -5,6 +5,7 @@ import asyncio
 import getpass
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -64,30 +65,96 @@ def selected_identity(path, device=None):
 
 
 class Terminal:
-    def __init__(self, output, *, environment, width=None, terminal_width=None):
+    def __init__(self, output, *, environment, width=None, terminal_width=None, input_stream=None):
         self.output = output
+        self.input = sys.stdin if input_stream is None else input_stream
         self.tty = output.isatty() and environment.get("TERM") != "dumb"
         self.color = self.tty and "NO_COLOR" not in environment
         self.fixed_width = width
-        self.terminal_width = terminal_width or (lambda: shutil.get_terminal_size((80, 24)).columns)
+        self.terminal_width = terminal_width or self.output_columns
         self.active = False
+        self.previous = []
+        self.rows = 0
+        self.columns = None
+
+    def output_columns(self):
+        try:
+            return os.get_terminal_size(self.output.fileno()).columns or 80
+        except (AttributeError, OSError, ValueError):
+            return shutil.get_terminal_size((80, 24)).columns
+
+    @property
+    def interactive(self):
+        return self.tty and self.input.isatty()
 
     @property
     def width(self):
-        return self.fixed_width or self.terminal_width()
+        columns = max(1, self.terminal_width())
+        return min(self.fixed_width, columns) if self.fixed_width else columns
 
     def draw(self, text):
-        if self.tty:
+        lines = text.rstrip().splitlines()
+        columns = max(1, self.terminal_width())
+        resized = self.active and columns != self.columns
+        if lines == self.previous and not resized:
+            return
+        if resized:
+            # Hard-newline board rows can reflow when the terminal shrinks.
+            # Erase only their current physical footprint, preserving shell
+            # history and never using clear-screen/alternate-screen controls.
+            physical = sum(max(1, (len(self.cells(line)) + columns - 1) // columns)
+                           for line in self.previous) + self.rows - len(self.previous)
+            self.output.write(f"\033[{physical}A\r" + "\033[2K\n" * physical + f"\033[{physical}A\r")
+            self.previous = []
+            self.active = False
+        if not self.color:
+            self.output.write("\n".join(lines) + "\n")
+        elif not self.active:
             self.active = True
-            self.output.write("\033[?25l\033[H\033[2J")
-        self.output.write(text.rstrip() + "\n")
+            self.rows = len(lines)
+            self.output.write("\033[?25l" + "\n".join(lines) + "\n")
+        else:
+            if len(lines) > self.rows:
+                self.output.write("\n" * (len(lines) - self.rows))
+                self.rows = len(lines)
+            for row in range(max(len(lines), len(self.previous))):
+                old = self.cells(self.previous[row]) if row < len(self.previous) else []
+                new = self.cells(lines[row]) if row < len(lines) else []
+                for column in range(max(len(old), len(new))):
+                    before = old[column] if column < len(old) else (" ", "")
+                    after = new[column] if column < len(new) else (" ", "")
+                    if before == after:
+                        continue
+                    # Replace only a changed cell, so heartbeat brightness never
+                    # clears the screen, flashes a line or rewrites its labels.
+                    distance = self.rows - row
+                    self.output.write(f"\033[{distance}A\r")
+                    if column:
+                        self.output.write(f"\033[{column}C")
+                    char, style = after
+                    self.output.write((f"\033[{style}m" if style else "\033[0m") + char)
+                    self.output.write(f"\033[0m\r\033[{distance}B")
+        self.previous = lines
+        self.columns = columns
         self.output.flush()
+
+    @staticmethod
+    def cells(text):
+        style, cells = "", []
+        for part in re.split(r"(\033\[[0-9;]*m)", text):
+            if part.startswith("\033["):
+                style = part[2:-1] if part != "\033[0m" else ""
+            else:
+                cells.extend((char, style) for char in part)
+        return cells
 
     def restore(self):
         if self.active:
             self.output.write("\033[0m\033[?25h\n")
             self.output.flush()
             self.active = False
+            self.previous = []
+            self.rows = 0
 
 
 def candidate_event(event, data):
@@ -143,34 +210,59 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
 async def present(operation, *, state, render, terminal, now=time.monotonic,
                   sleep=asyncio.sleep, recording=False, record=None):
     """Cancel the refresh loop as soon as the session ends; settle all cleanup."""
+    recording_active = recording
+    def record_candidate(event, **data):
+        nonlocal recording_active
+        try:
+            return record(event, **data)
+        except BaseException:
+            recording_active = False
+            raise
+
     def draw():
         terminal.draw(render(state, now=now(), width=terminal.width,
-                             color=terminal.color, recording=recording))
+                             color=terminal.color, recording=recording_active))
 
     async def refresh():
+        # A pre-auth frame would remain above the hidden prompt and move our
+        # cursor origin. Begin one panel only after identity/authentication.
+        while state.connection != "connected":
+            await sleep(0.05)
         while True:
             draw()
             await sleep(0.5)
 
-    session = asyncio.create_task(collect_board(operation, state=state, now=now, record=record))
+    async def keyboard():
+        # Never register stdin while discovery, Keychain or getpass owns it.
+        while state.connection != "connected":
+            await sleep(0.05)
+        from ecoflow_ble.board_keys import wait_for_exit
+        await wait_for_exit(terminal.input)
+
+    session = asyncio.create_task(collect_board(operation, state=state, now=now,
+                                               record=record_candidate if record is not None else None))
     display = asyncio.create_task(refresh())
+    tasks = [session, display]
+    if terminal.interactive:
+        tasks.append(asyncio.create_task(keyboard()))
     try:
-        done, _ = await asyncio.wait({session, display}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
         from ecoflow_ble.type7 import finish_cleanup
         async def settle():
-            for task in (session, display):
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            results = await asyncio.gather(session, display, return_exceptions=True)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
             state.set_connection("disconnected")
             failure = next((result for result in results
                             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)), None)
             try:
                 try:
-                    draw()
+                    if terminal.previous:
+                        draw()
                 finally:
                     terminal.restore()
             finally:
@@ -209,9 +301,9 @@ def demo(state, *, now):
 
 def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
          load_primitives=None, output=None, environment=None):
-    parser = argparse.ArgumentParser(description="Live receive-only P511 candidate board; Ctrl-C stops and disconnects.")
+    parser = argparse.ArgumentParser(description="Live receive-only P511 board; q, Esc or Ctrl-C stops and disconnects.")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--demo", action="store_true", help="One synthetic offline frame; no BLE, identity or Keychain")
+    mode.add_argument("--demo", action="store_true", help="Synthetic offline board; no BLE, identity or Keychain")
     mode.add_argument("--check", action="store_true", help="Validate local evidence/codecs offline; no Keychain")
     mode.add_argument("--clear-id", action="store_true", help="Delete only this board's Keychain identity and exit")
     mode.add_argument("--replace-id", action="store_true", help="Replace this board's Keychain identity with hidden input and exit")
@@ -222,15 +314,34 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     parser.add_argument("--timeout", type=positive_seconds, default=30, help="Independent handshake/stage budget, at most 30s")
     parser.add_argument("--width", type=int, help="Override terminal width, including narrow offline demos")
     parser.add_argument("--output", help="Optional new private captures/*.jsonl candidate log")
+    parser.add_argument("--once", action="store_true", help="With --demo, print one frame even on an interactive TTY")
     args = parser.parse_args(argv)
     if args.timeout > 30 or (args.width is not None and args.width < 1):
         parser.error("Use timeout <=30 and width >=1")
+    if args.once and not args.demo:
+        parser.error("--once requires --demo")
     output = output or sys.stdout
     environment = os.environ if environment is None else environment
     from ecoflow_ble.board_view import BoardState, render_board
     terminal = Terminal(output, environment=environment, width=args.width)
     state = BoardState()
     if args.demo:
+        if terminal.interactive and not args.once:
+            async def simulate(emit):
+                emit("protocol_stage", status="owned_account_authenticated")
+                while True:
+                    demo(state, now=time.monotonic())
+                    await asyncio.sleep(1)
+            def render_demo(*arguments, **options):
+                banner = textwrap.fill("DEMO — synthetic, unverified data", width=options["width"])
+                return banner + "\n" + render_board(*arguments, **options)
+            try:
+                asyncio.run(present(simulate, state=state, render=render_demo, terminal=terminal))
+            except KeyboardInterrupt:
+                raise SystemExit(130)
+            finally:
+                terminal.restore()
+            return
         instant = time.monotonic()
         demo(state, now=instant)
         output.write(textwrap.fill("DEMO — synthetic, unverified data", width=terminal.width) + "\n")
@@ -269,7 +380,6 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         runner_task = None
         def prepare():
             nonlocal user_id
-            terminal.restore()
             # Runner cancels the CLI root, while present collects in a child.
             # Inspect both after installing the handler, before any Keychain or
             # prompt access. A pending root cancellation must not start identity
