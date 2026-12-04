@@ -2,8 +2,8 @@
 
 [Project overview](../README.md)
 
-From the repository root, run `uv run --extra type7 ecoflow-board` on first use.
-Alternatively, run `uv sync --python 3.13 --extra type7` once, then
+From the repository root, run `uv run ecoflow-board` on first use.
+Alternatively, run `uv sync --python 3.13` once, then
 `uv run ecoflow-board`. Defaults reuse `captures/selected-scan.jsonl` and the
 pinned checkout at `captures/ha-ef-ble`. `--check` validates them offline;
 `--demo` uses synthetic data only, with `--once` for scripted single-frame output.
@@ -54,24 +54,30 @@ and remain local; do not commit them. For hardware comparison, follow the
 ## Web board
 
 ```sh
-# First run (installs the optional Type7 dependencies too):
-uv run --extra type7 ecoflow-board --web
-# After uv sync --python 3.13 --extra type7:
+# First run (installs all required dependencies too):
+uv run ecoflow-board
+# After uv sync --python 3.13:
 uv run ecoflow-board --web-only
 ```
 
-Open <http://127.0.0.1:8473/>. `--web` runs the existing TUI and HTTP in one
+Open <http://127.0.0.1:8473/>. The default command (also `--web`) runs the TUI and HTTP in one
 process and event loop, using one state and one authenticated BLE session.
+`--no-web` runs the TUI without HTTP. After binding, the actual local URL
+appears in the same TUI panel (after authentication, so it does not disturb
+the hidden prompt); web-only mode prints it once immediately.
 `--web-only` does not create a terminal UI or keyboard controls; the hidden
 identity prompt and Keychain preparation still run as usual. Stop it with
-Ctrl-C. `--temporary-id` works in both web modes. `--web` and `--web-only` are
-mutually exclusive; neither accepts `--demo`, `--check`, `--clear-id` or
+Ctrl-C. `--temporary-id` works in both web modes. `--web`, `--web-only` and `--no-web` are
+mutually exclusive. Explicit web flags do not accept `--demo`, `--check`, `--clear-id` or
 `--replace-id`. `--width` is only for a terminal, and `--once` remains demo-only.
+Help, `--check`, `--demo`, `--clear-id` and `--replace-id` remain offline
+without starting HTTP; default web applies only to the live board.
 
 The HTTP listener binds only `127.0.0.1`; there is no public bind option.
-`--web-port PORT` (1–65535, default 8473) requires a web mode. If binding fails,
+`--web-port PORT` (1–65535, default 8473) works with the default live mode or an explicit web flag, and is rejected
+with `--no-web` or offline modes. If binding fails,
 the command reports the local URL and suggests checking its owner or selecting
-another port before BLE or identity preparation starts. Evidence/codecs are
+another port (or `--no-web`) before BLE or identity preparation starts. Evidence/codecs are
 still validated first. Closing the session with q/Esc in the TUI, Ctrl-C,
 disconnection or an error closes HTTP and outstanding requests too. Reloading
 or opening multiple browser tabs does not create more BLE sessions.
@@ -90,8 +96,8 @@ is installed.
 ## Private Tailscale access
 
 The application serves local HTTP. Tailscale Serve provides the separate HTTPS
-route inside your tailnet. The current development machine already has its
-8473 mapping; do not replace it or stop an unknown process. A temporary page
+route inside your tailnet. Use the tailnet HTTPS URL only after its mapping has been configured.
+The current development machine already has its 8473 mapping; do not replace it or stop an unknown process. A temporary page
 marked **DEMO** is synthetic and must not be treated as a live device session.
 Its owner must retire that preview before starting the real board on 8473.
 
@@ -135,5 +141,5 @@ See the [official Serve command reference](https://tailscale.com/docs/reference/
 - **REC is off.** Start it with `r` in an interactive TUI, or supply a new
   `--output` file at launch. A browser cannot toggle recording. Live and REC
   indicators describe different things.
-- **I want an offline demo.** Use `uv run --extra type7 ecoflow-board --demo`.
+- **I want an offline demo.** Use `uv run ecoflow-board --demo`.
   The production web CLI deliberately rejects demo mode and demo URL queries.

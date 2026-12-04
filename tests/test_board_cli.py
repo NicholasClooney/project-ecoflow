@@ -79,7 +79,7 @@ class BoardCLIFlows(unittest.TestCase):
             try:
                 Path("captures").mkdir()
                 Path("captures/selected-scan.jsonl").write_text(json.dumps(advertisement_record()) + "\n")
-                main(["--temporary-id"], make_keychain=unexpected,
+                main(["--temporary-id", "--no-web"], make_keychain=unexpected,
                      prompt=lambda: prompted.append(True) or "123", load_primitives=lambda _: object(),
                      run_session=run, output=io.StringIO())
             finally:

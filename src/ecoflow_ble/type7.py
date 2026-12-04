@@ -376,7 +376,7 @@ def main():
     try:
         expected = identity_from_capture(args.evidence, args.device)
         codecs = load_codecs(args.upstream)
-        # Import the optional dependency before any Bluetooth operation.
+        # Import the protocol dependency before any Bluetooth operation.
         import ecdsa  # noqa: F401
         if not args.execute_key_exchange:
             print("Offline evidence/codecs validated; no Bluetooth operations. Telemetry remains unavailable.")
@@ -397,7 +397,7 @@ def main():
                 raise SystemExit(1)
         print("Pre-auth public-key exchange ended; no user authentication or telemetry validation.")
     except (OSError, ValueError, ImportError) as exc:
-        parser.exit(1, f"Offline preflight failed ({type(exc).__name__}); check evidence, optional dependencies and pinned checkout.\n")
+        parser.exit(1, f"Offline preflight failed ({type(exc).__name__}); check evidence, installed dependencies and pinned checkout.\n")
 
 
 if __name__ == "__main__":

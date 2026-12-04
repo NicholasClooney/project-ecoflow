@@ -17,13 +17,17 @@ Use Python 3.13+ for Type7 diagnostics and sampling. Basic inspection supports
 Python 3.11+. From the repository root:
 
 ```sh
-uv sync --python 3.13 --extra type7
-uv run --extra type7 ecoflow-sample --help
+uv sync --python 3.13
+uv run ecoflow-sample --help
 ```
 
 Alternatively, create and activate a Python 3.13 virtual environment, then run
-`python -m pip install -e '.[type7]'`. Installed `ecoflow-*` commands work outside
+`python -m pip install -e .`. Installed `ecoflow-*` commands work outside
 the repository too. The account helper and live Type7 adapter are for macOS.
+The default install includes Bleak 3.1.0, ECDSA and PyCryptodome; no extra is
+needed. The empty `type7` extra remains a compatibility alias for older commands.
+Pinned upstream codecs still require Python 3.13+, including for board `--check`;
+basic inspection and offline `--demo` retain Python 3.11+ support.
 
 ## Run
 
@@ -43,11 +47,11 @@ messages. For one-shot sampling, supply the matching scan evidence and a local
 First validate offline, then run the sampler when ready:
 
 ```sh
-uv run --extra type7 ecoflow-battery-sample \
+uv run ecoflow-battery-sample \
   --device 'UUID-FROM-THIS-MAC' --evidence captures/scan.jsonl \
   --upstream '/path/to/pinned/ha-ef-ble' --check
 
-uv run --extra type7 ecoflow-sample \
+uv run ecoflow-sample \
   --device 'UUID-FROM-THIS-MAC' --evidence captures/scan.jsonl \
   --upstream '/path/to/pinned/ha-ef-ble'
 ```
@@ -63,23 +67,27 @@ working directory. Output files are private and never overwrite an existing
 capture. See [sampling and evidence](docs/sampling.md) for defaults and comparison
 procedures.
 
-For a live terminal board, reuse `captures/selected-scan.jsonl` and the pinned
+For a live terminal and web board, reuse `captures/selected-scan.jsonl` and the pinned
 checkout at `captures/ha-ef-ble` (override with `--evidence` and `--upstream`):
 
 ```sh
-uv run --extra type7 ecoflow-board --demo --width 32
-uv run --extra type7 ecoflow-board --check
-uv run --extra type7 ecoflow-board
-uv run --extra type7 ecoflow-board --web
+uv run ecoflow-board --demo --width 32
+uv run ecoflow-board --check
+uv run ecoflow-board
+uv run ecoflow-board --web-only
+uv run ecoflow-board --no-web
 ```
 
-`--web` adds a read-only page at <http://127.0.0.1:8473/> to the same
-terminal session; `--web-only` hides the terminal UI. Both share one BLE
-connection. After `uv sync --python 3.13 --extra type7`, the shorter
-`uv run ecoflow-board --web` also works. Check port availability before starting;
+The default command runs the TUI and read-only page at
+<http://127.0.0.1:8473/> in the same session (`--web` is an explicit alias).
+`--web-only` hides the TUI; `--no-web` runs only the TUI. All modes use one
+BLE connection. The default install includes all required Type7 dependencies.
+Check port availability before starting;
 `--web-port 8474` selects another loopback port. The [board guide](docs/board.md)
 covers private Tailscale access at `https://<tailnet-hostname>:8473/` and recording.
-Web modes cannot be combined with `--demo`.
+Offline `--demo`, `--check` and help do not start HTTP. Explicit web flags
+cannot be combined with `--demo`. The actual local URL stays in the TUI
+panel, or prints once in web-only mode.
 
 The board authenticates once and receives until `q`, Esc, Ctrl-C or disconnection, with
 no automatic reconnect. Demo/check never access Bluetooth or Keychain. Live
@@ -104,7 +112,7 @@ only at the hidden terminal prompt.
 Module entry points are also available after installation:
 
 ```sh
-uv run --extra type7 python -m ecoflow_ble.battery_sample --help
+uv run python -m ecoflow_ble.battery_sample --help
 uv run python -m ecoflow_ble.account_tool --help
 ```
 

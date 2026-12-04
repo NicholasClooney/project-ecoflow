@@ -11,7 +11,7 @@ must expose write-with-response `0002` and notify `0003`; the additional
 `0005/0006/0007` transport is not used. These are strict diagnostic boundaries,
 not a firmware compatibility claim. See the [earlier trials](validation/2026-12-04-early-trials.md).
 
-Use Python 3.13+, Bleak 3.1.0 (pinned by the `type7` extra), and an operator-supplied local checkout of
+Use Python 3.13+, Bleak 3.1.0 (pinned by the default dependencies), and an operator-supplied local checkout of
 [ha-ef-ble at fb709a6](https://github.com/rabits/ha-ef-ble/tree/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1).
 Only five pure codec source files are loaded after SHA-256 verification. Package
 initializers, HA integration, Connection/DeviceBase/UnsupportedDevice, diagnostics,
@@ -19,7 +19,7 @@ protobuf and `keydata` are not imported. No upstream files are copied into this
 repository. Preserve that checkout's Apache-2.0 license and any applicable notices.
 
 ```sh
-uv sync --python 3.13 --extra type7
+uv sync --python 3.13
 uv run ecoflow-type7 --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
   --evidence '/path/to/private/scan.jsonl' --upstream '/path/to/pinned/ha-ef-ble'
 ```
@@ -101,7 +101,7 @@ The default command validates local evidence and codecs offline:
 
 
 ```sh
-uv sync --python 3.13 --extra type7
+uv sync --python 3.13
 uv run ecoflow-type7-session --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
   --evidence '/path/to/private/scan.jsonl' --upstream '/path/to/pinned/ha-ef-ble'
 ```

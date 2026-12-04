@@ -21,7 +21,7 @@ import ecoflow_ble.board as board
 from test_type7 import advertisement_record
 
 scenario = sys.argv[1]
-board_args = []
+board_args = ["--no-web"]
 for suffix, flag in [("_web_only", "--web-only"), ("_web", "--web")]:
     if scenario.endswith(suffix):
         scenario = scenario.removesuffix(suffix)

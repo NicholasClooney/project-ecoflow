@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as directory:
     Path('captures').mkdir()
     Path('captures/selected-scan.jsonl').write_text(json.dumps(advertisement_record()) + '\n')
     try:
-        main(['--output', 'captures/keys.jsonl'],
+        main(['--no-web', '--output', 'captures/keys.jsonl'],
              make_keychain=lambda: SimpleNamespace(read=lambda: None, write=lambda value: None),
              load_primitives=lambda _: object(), run_session=run)
     finally:

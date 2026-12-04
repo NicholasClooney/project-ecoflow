@@ -53,10 +53,10 @@ checkout and the audited, original public HTML source described in
 [protocol](protocol.md) and [account](account.md):
 
 ```sh
-uv sync --python 3.13 --extra type7
+uv sync --python 3.13
 ECOFLOW_TEST_UPSTREAM='/path/to/pinned/ha-ef-ble' \
 ECOFLOW_TEST_ACCOUNT_SOURCE='/path/to/audited/user_id.html' \
-  uv run --extra type7 python -m unittest discover -s tests -v
+  uv run python -m unittest discover -s tests -v
 ```
 
 Node is required for the offline browser-form test. Without these optional
@@ -70,7 +70,7 @@ uv build
 ECOFLOW_TEST_DIST="$PWD/dist" uv run python -m unittest discover -s tests -p test_distribution.py -v
 uv venv /path/to/isolated-env --python 3.13
 uv pip install --python /path/to/isolated-env/bin/python \
-  './dist/ecoflow_ble_probe-0.1.0-py3-none-any.whl[type7]'
+  './dist/ecoflow_ble_probe-0.1.0-py3-none-any.whl'
 cd /path/outside/repository
 /path/to/isolated-env/bin/ecoflow-battery-sample --help
 /path/to/isolated-env/bin/python -m ecoflow_ble.account_tool --help

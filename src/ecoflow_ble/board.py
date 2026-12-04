@@ -84,6 +84,7 @@ class Terminal:
         self.rows = 0
         self.columns = None
         self.on_record = None
+        self.status_line = None
 
     def output_columns(self):
         try:
@@ -101,6 +102,8 @@ class Terminal:
         return min(self.fixed_width, columns) if self.fixed_width else columns
 
     def draw(self, text):
+        if self.status_line:
+            text = textwrap.fill(self.status_line, width=self.width) + "\n" + text
         lines = text.rstrip().splitlines()
         columns = max(1, self.terminal_width())
         resized = self.active and columns != self.columns
@@ -369,18 +372,23 @@ async def run_board(operation, *, state, terminal=None, recording=None, record=N
 
 
 async def run_web_board(operation, *, state, port=8473, live_step_seconds=2,
-                        terminal=None, record=None):
+                        terminal=None, record=None, output=None):
     """Serve the same state and single collection on this event loop."""
     from ecoflow_ble.board_web import serve_board
     async with AsyncExitStack() as stack:
         try:
-            await stack.enter_async_context(serve_board(
+            bound_port = await stack.enter_async_context(serve_board(
                 lambda: state.snapshot(now=time.monotonic()), port=port,
                 live_step_seconds=live_step_seconds))
         except OSError:
             raise WebBindError(
                 f"Cannot listen on http://127.0.0.1:{port}/; the port may be in use. "
-                "Check its owner or choose --web-port PORT.") from None
+                "Check its owner, choose --web-port PORT or use --no-web.") from None
+        url = f"Web: http://127.0.0.1:{bound_port}/"
+        if terminal is not None:
+            terminal.status_line = url
+        else:
+            print(url, file=output or sys.stdout, flush=True)
         return await run_board(operation, state=state, terminal=terminal, record=record)
 
 
@@ -417,9 +425,10 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     mode.add_argument("--replace-id", action="store_true", help="Replace this board's Keychain identity with hidden input and exit")
     mode.add_argument("--temporary-id", action="store_true", help="Hidden input for this run only; never access Keychain")
     web = parser.add_mutually_exclusive_group()
-    web.add_argument("--web", action="store_true", help="Run terminal and read-only HTTP board together (127.0.0.1:8473)")
+    web.add_argument("--web", action="store_true", help="Run terminal and HTTP together (default; 127.0.0.1:8473)")
     web.add_argument("--web-only", action="store_true", help="Run HTTP board without terminal UI; Ctrl-C stops")
-    parser.add_argument("--web-port", type=int, help="Loopback HTTP port, 1-65535 (default: 8473); requires a web mode")
+    web.add_argument("--no-web", action="store_true", help="Run terminal only, without HTTP")
+    parser.add_argument("--web-port", type=int, help="Loopback HTTP port, 1-65535 (default: 8473); requires live web mode")
     parser.add_argument("--device", help="Optional exact device selector; otherwise use the unique evidenced candidate")
     parser.add_argument("--evidence", default="captures/selected-scan.jsonl")
     parser.add_argument("--upstream", default="captures/ha-ef-ble")
@@ -434,10 +443,11 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         parser.error("Use timeout <=30 and width >=1")
     if args.once and not args.demo:
         parser.error("--once requires --demo")
-    web_enabled = args.web or args.web_only
+    offline = args.demo or args.check or args.clear_id or args.replace_id
+    web_enabled = not args.no_web and not offline
     if args.web_port is not None and (not web_enabled or not 1 <= args.web_port <= 65535):
-        parser.error("--web-port requires --web or --web-only and a port from 1 to 65535")
-    if web_enabled and (args.demo or args.check or args.clear_id or args.replace_id):
+        parser.error("--web-port requires live web mode and a port from 1 to 65535")
+    if (args.web or args.web_only) and offline:
         parser.error("--web/--web-only cannot be combined with --demo, --check, --clear-id or --replace-id")
     if args.web_only and args.width is not None:
         parser.error("--width requires a terminal; omit it with --web-only")
@@ -546,7 +556,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                 if web_enabled:
                     return await run_web_board(operation, state=state, terminal=terminal,
                         record=recorder.emit, port=args.web_port or 8473,
-                        live_step_seconds=args.live_step_seconds)
+                        live_step_seconds=args.live_step_seconds, output=output)
                 return await run_board(operation, state=state, terminal=terminal,
                                        record=recorder.emit)
             asyncio.run(execute())

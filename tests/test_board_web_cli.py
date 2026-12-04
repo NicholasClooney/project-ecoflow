@@ -56,7 +56,8 @@ async def get(port, path="/api/snapshot"):
 
 class WebCLIFlows(unittest.TestCase):
     def test_invalid_combinations_fail_before_identity_or_ble(self):
-        arguments = [["--web", "--web-only"], ["--web-port", "8474"],
+        arguments = [["--web", "--web-only"], ["--no-web", "--web-port", "8474"],
+                     ["--no-web", "--web"], ["--no-web", "--web-only"], ["--demo", "--web-port", "8474"],
                      ["--web-only", "--width", "40"], ["--web", "--once"]]
         arguments += [[mode, option] for mode in ["--web", "--web-only"]
                       for option in ["--demo", "--check", "--clear-id", "--replace-id"]]
@@ -79,10 +80,11 @@ class WebCLIFlows(unittest.TestCase):
             self.assertEqual(failure.exception.code, 1)
             self.assertIn(f"127.0.0.1:{port}", error.getvalue())
             self.assertIn("--web-port", error.getvalue())
+            self.assertIn("--no-web", error.getvalue())
             self.assertIn("port may be in use", error.getvalue())
 
     def test_both_cli_modes_share_live_telemetry_and_initial_recording(self):
-        for mode in ["--web", "--web-only"]:
+        for mode in [None, "--web", "--web-only"]:
             with self.subTest(mode=mode), evidence_directory():
                 port, sessions, prompts = available_port(), [], []
                 output = io.StringIO()
@@ -96,7 +98,7 @@ class WebCLIFlows(unittest.TestCase):
                         self.assertEqual(snapshot["battery"]["soc_percent"], 73)
                         self.assertTrue(snapshot["recording"])
                     self.assertIn(b"--board-live-step: 0.25s", await get(port, "/board.css"))
-                main([mode, "--web-port", str(port), "--temporary-id", "--live-step-seconds", "0.25",
+                main(([mode] if mode else []) + ["--web-port", str(port), "--temporary-id", "--live-step-seconds", "0.25",
                       "--output", "captures/first.jsonl"], output=output, make_keychain=unexpected,
                      prompt=lambda: prompts.append("hidden") or "123", load_primitives=lambda _: object(),
                      run_session=session)
@@ -105,7 +107,9 @@ class WebCLIFlows(unittest.TestCase):
                 rows = [json.loads(line) for line in Path("captures/first.jsonl").read_text().splitlines()]
                 self.assertEqual([row["value"] for row in rows], [73])
                 if mode == "--web-only":
-                    self.assertEqual(output.getvalue(), "")
+                    self.assertEqual(output.getvalue(), f"Web: http://127.0.0.1:{port}/\n")
+                else:
+                    self.assertIn(f"http://127.0.0.1:{port}/", output.getvalue())
                 with socket.socket() as client:
                     self.assertNotEqual(client.connect_ex(("127.0.0.1", port)), 0)
 
@@ -169,6 +173,7 @@ class WebLifecycleFlows(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(OSError):
                         await asyncio.open_connection("127.0.0.1", port)
                     if tui:
+                        self.assertIn(f"http://127.0.0.1:{port}/", output.getvalue())
                         self.assertTrue(output.getvalue().endswith("\033[0m\033[?25h\n"))
 
     async def test_q_in_real_terminal_closes_shared_http_session(self):
@@ -195,6 +200,7 @@ class WebLifecycleFlows(unittest.IsolatedAsyncioTestCase):
                 os.write(master, b"q")
                 await asyncio.wait_for(task, 2)
                 self.assertTrue(cleaned.is_set())
+                self.assertEqual(terminal.output.getvalue().count(f"http://127.0.0.1:{port}/"), 1)
                 with self.assertRaises(OSError):
                     await asyncio.open_connection("127.0.0.1", port)
             finally:

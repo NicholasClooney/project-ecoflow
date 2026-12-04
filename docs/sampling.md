@@ -5,7 +5,7 @@
 ## One-shot sampler
 
 From the project root, install the reviewed dependencies once with
-`uv sync --python 3.13 --extra type7`. Keep your local `ha-ef-ble` checkout at
+`uv sync --python 3.13`. Keep your local `ha-ef-ble` checkout at
 `fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1`; supply its location explicitly via
 `--upstream`. No runtime source is copied to a temporary launcher.
 
@@ -24,7 +24,7 @@ UUID, confirms scanning stopped, prompts for the existing bound account ID with
 hidden input, authenticates once and listens without further writes for 20 seconds:
 
 ```sh
-uv run --extra type7 ecoflow-sample --device 'EXISTING-MAC-UUID' --evidence captures/selected-scan.jsonl --upstream '/path/to/pinned/ha-ef-ble'
+uv run ecoflow-sample --device 'EXISTING-MAC-UUID' --evidence captures/selected-scan.jsonl --upstream '/path/to/pinned/ha-ef-ble'
 ```
 
 The battery experiment is also installed as `ecoflow-battery-sample` (or
@@ -33,7 +33,7 @@ arguments, and shows raw battery candidates without interpreting units, signs
 or state enums. For an offline preflight:
 
 ```sh
-uv run --extra type7 ecoflow-battery-sample --device 'EXISTING-MAC-UUID' --evidence captures/selected-scan.jsonl --upstream '/path/to/pinned/ha-ef-ble' --check
+uv run ecoflow-battery-sample --device 'EXISTING-MAC-UUID' --evidence captures/selected-scan.jsonl --upstream '/path/to/pinned/ha-ef-ble' --check
 ```
 
 Add `--check` for offline validation with no scan, connection or ID prompt.
@@ -143,7 +143,7 @@ assumption that an ID is cached. Prepare one stable physical setup and this
 single authenticated receive-only session on the user's Mac:
 
 ```sh
-uv sync --python 3.13 --extra type7
+uv sync --python 3.13
 uv run ecoflow-type7-session --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
   --evidence '/path/to/private/scan.jsonl' \
   --upstream '/path/to/pinned/ha-ef-ble' \

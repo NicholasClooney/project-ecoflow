@@ -95,21 +95,15 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "bleak" },
-]
-
-[package.optional-dependencies]
-type7 = [
-    { name = "bleak" },
     { name = "ecdsa" },
     { name = "pycryptodome" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "bleak", specifier = ">=1.1,<4" },
-    { name = "bleak", marker = "extra == 'type7'", specifier = "==3.1.0" },
-    { name = "ecdsa", marker = "extra == 'type7'", specifier = "~=0.19" },
-    { name = "pycryptodome", marker = "extra == 'type7'", specifier = "~=3.23" },
+    { name = "bleak", specifier = "==3.1.0" },
+    { name = "ecdsa", specifier = "~=0.19" },
+    { name = "pycryptodome", specifier = "~=3.23" },
 ]
 provides-extras = ["type7"]
 
