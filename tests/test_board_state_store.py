@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -222,6 +223,72 @@ except StateStoreBusy:
                     self.fail('Invalid salt was accepted')
             self.assertEqual((root / '.salt').read_bytes(), b'incomplete')
             self.assertEqual(path.read_bytes(), content)
+
+    def test_complete_directory_backup_restores_both_devices_with_original_salt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / 'original'
+            restored = Path(directory) / 'restored'
+            totals = {'device-A': BoardTotals(150, 4, 70), 'device-B': BoardTotals(80, 2, 30)}
+            for identity, value in totals.items():
+                with BoardStateStore(original, identity) as store:
+                    store.save(value)
+            shutil.copytree(original, restored)
+            shutil.rmtree(original)
+            for identity, value in totals.items():
+                with BoardStateStore(restored, identity) as store:
+                    self.assertEqual(store.load(), value)
+                    self.assertIsNone(store.recovery_warning)
+
+    def test_backup_missing_hidden_salt_preserves_files_until_original_salt_is_restored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / 'original'
+            restored = Path(directory) / 'restored'
+            totals = {'device-A': BoardTotals(150, 4, 70), 'device-B': BoardTotals(80, 2, 30)}
+            for identity, value in totals.items():
+                with BoardStateStore(original, identity) as store:
+                    store.save(value)
+            shutil.copytree(original, restored, ignore=shutil.ignore_patterns('.*'))
+            before = {path.name: path.read_bytes() for path in restored.iterdir()}
+            for identity in totals:
+                with self.assertRaises(StateStoreError) as error:
+                    with BoardStateStore(restored, identity):
+                        self.fail('Missing original salt was accepted')
+                self.assertIn('restore the original .salt', str(error.exception))
+                self.assertNotIn(identity, str(error.exception))
+                self.assertNotIn(str(restored), str(error.exception))
+                self.assertFalse((restored / '.salt').exists())
+                after = {path.name: path.read_bytes() for path in restored.iterdir()
+                         if path.name != '.salt.lock'}
+                self.assertEqual(after, before)
+            shutil.copyfile(original / '.salt', restored / '.salt')
+            for identity, value in totals.items():
+                with BoardStateStore(restored, identity) as store:
+                    self.assertEqual(store.load(), value)
+
+    def test_missing_salt_with_only_device_lock_backup_or_checkpoint_is_not_regenerated(self):
+        for name in ('a' * 64 + '.lock', 'a' * 64 + '.json',
+                     'a' * 64 + '.json.corrupt-example', '.' + 'a' * 64 + '.json.example'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / 'state'
+                root.mkdir()
+                evidence = root / name
+                evidence.write_bytes(b'preserve this evidence')
+                with self.assertRaises(StateStoreError):
+                    with BoardStateStore(root, 'device'):
+                        self.fail('Device state evidence was ignored')
+                self.assertFalse((root / '.salt').exists())
+                self.assertEqual(evidence.read_bytes(), b'preserve this evidence')
+
+    def test_salt_initialization_lock_alone_does_not_prevent_first_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'state'
+            root.mkdir()
+            (root / '.salt.lock').touch()
+            with BoardStateStore(root, 'device') as store:
+                self.assertEqual(store.load(), BoardTotals())
+                store.save(BoardTotals(10, 1, 2))
+            with BoardStateStore(root, 'device') as store:
+                self.assertEqual(store.load(), BoardTotals(10, 1, 2))
 
     def test_symlinks_and_io_failures_do_not_touch_the_target_or_return_zero(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -121,6 +121,16 @@ def _local_salt(root, replace_file):
         try:
             salt = _read_private(path, 32)
         except FileNotFoundError:
+            # Check while holding the initialization lock. Device lock files,
+            # checkpoints, corrupt backups and checkpoint temporaries all
+            # indicate that replacing the salt could orphan existing totals.
+            if any(entry.name != ".salt.lock" and (
+                    entry.name.endswith((".json", ".lock")) or ".json." in entry.name)
+                    for entry in root.iterdir()):
+                raise StateStoreError(
+                    "Board statistics salt is missing; restore the original .salt "
+                    "from a complete state-directory backup. Existing files were preserved"
+                )
             salt = secrets.token_bytes(32)
             _atomic_write(path, salt, replace_file)
         if len(salt) != 32:
@@ -138,6 +148,8 @@ class BoardStateStore:
     and zero totals are returned with ``recovery_warning`` set. Later ``save``
     can checkpoint normally. I/O failures raise StateStoreError instead of
     silently discarding totals. StateStoreBusy is the nonblocking lock failure.
+    Back up the entire state directory, including the hidden .salt file: a
+    missing salt alongside device files requires restoring the original salt.
 
     ``replace_file`` is the atomic filesystem boundary; it can be injected to
     exercise failed checkpoints. Device identities must already be canonical;
