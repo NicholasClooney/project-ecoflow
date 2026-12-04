@@ -373,8 +373,7 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
 
     def draw():
         terminal.draw(render(state, now=now(), width=terminal.width,
-                             color=terminal.color, recording=recording_active,
-                             status_line=terminal.status_line))
+                             color=terminal.color, recording=recording_active))
 
     async def refresh():
         # A pre-auth frame would remain above the hidden prompt and move our
@@ -432,7 +431,9 @@ async def run_board(operation, *, state, terminal=None, recording=None, record=N
     if terminal is None:
         return await collect_board(operation, state=state, record=record)
     from ecoflow_ble.board_view import render_board
-    return await present(operation, state=state, render=render_board, terminal=terminal,
+    def render(state, **options):
+        return render_board(state, status_line=terminal.status_line, **options)
+    return await present(operation, state=state, render=render, terminal=terminal,
                          recording=recording, record=record)
 
 

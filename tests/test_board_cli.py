@@ -99,6 +99,27 @@ class BoardCLIFlows(unittest.TestCase):
 
 
 class BoardPresentationFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_renderer_signature_works_with_and_without_terminal_web_status(self):
+        for url in [None, 'Web: http://127.0.0.1:8473/']:
+            with self.subTest(url=url):
+                state, drawn, rendered = BoardState(), asyncio.Event(), []
+                output = io.StringIO()
+                output.isatty = lambda: True
+                terminal = Terminal(output, environment={}, width=40, input_stream=io.StringIO())
+                terminal.status_line = url
+                def render(state, *, now, width, color, recording=None):
+                    rendered.append(state.connection)
+                    drawn.set()
+                    return 'Legacy panel\n' + state.connection
+                async def operation(emit):
+                    emit('protocol_stage', status='owned_account_authenticated')
+                    await drawn.wait()
+                await present(operation, state=state, render=render, terminal=terminal, now=lambda: 10)
+                self.assertEqual(rendered, ['connected', 'disconnected'])
+                self.assertIn('Legacy panel', output.getvalue())
+                self.assertTrue(output.getvalue().endswith('\033[0m\033[?25h\n'))
+                self.assertFalse(terminal.active)
+
     async def test_cancellation_reports_unconfirmed_cleanup_for_tui_and_headless(self):
         for tui in [False, True]:
             for raises in [False, True]:
