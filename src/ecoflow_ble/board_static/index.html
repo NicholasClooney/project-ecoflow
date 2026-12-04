@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>RAPID Pro · 电源面板</title>
+  <link rel="stylesheet" href="./board.css">
+  <script src="./board.js" defer></script>
+</head>
+<body>
+  <main class="board" data-freshness="waiting">
+    <header class="heading">
+      <div><h1>RAPID Pro</h1><p>电源实时面板</p></div>
+      <span id="demo" class="demo" hidden>DEMO · 示例</span>
+      <span id="freshness" class="status" role="status">等待数据</span>
+    </header>
+    <p id="notice" class="notice">正在获取快照；未知值显示为 —。</p>
+    <section class="overview" aria-label="电池与总功率">
+      <div class="battery">
+        <h2>电量</h2>
+        <p class="soc"><span id="soc">—</span><span class="unit">%</span></p>
+        <div class="battery-track" aria-hidden="true"><div id="battery-fill"></div></div>
+        <dl class="battery-details">
+          <div><dt>电池状态</dt><dd id="battery-state">—</dd></div>
+          <div><dt>充电上限</dt><dd><span id="charge-limit">—</span> %</dd></div>
+        </dl>
+      </div>
+      <div class="totals">
+        <div class="total input"><h2>总输入</h2><p><span id="total-input">—</span><span class="unit">W</span></p></div>
+        <div class="total output"><h2>总输出</h2><p><span id="total-output">—</span><span class="unit">W</span></p></div>
+      </div>
+    </section>
+    <section class="port-section" aria-labelledby="ports-title">
+      <h2 id="ports-title">USB-C 端口</h2>
+      <div id="ports" class="ports"></div>
+    </section>
+    <footer class="footer">
+      <dl>
+        <div><dt>连接</dt><dd id="connection">—</dd></div>
+        <div><dt>记录</dt><dd id="recording">—</dd></div>
+        <div><dt>数据年龄</dt><dd id="sample-age">—</dd></div>
+        <div><dt>快照更新</dt><dd id="updated">—</dd></div>
+      </dl>
+      <p>每秒刷新 · 只读监测</p>
+    </footer>
+    <noscript><p class="notice">请启用 JavaScript 以获取实时数据。</p></noscript>
+  </main>
+</body>
+</html>

@@ -1,0 +1,76 @@
+:root {
+  color-scheme: light;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #17324e;
+  background: #edf3f9;
+  font-synthesis: none;
+  --input: #087c68;
+  --output: #6550b5;
+  --muted: #536779;
+  --line: #d8e2ec;
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 16px; }
+p, h1, h2, dl, dd { margin: 0; }
+h1 { font-size: 26px; letter-spacing: -.6px; }
+h2 { font-size: 14px; font-weight: 600; }
+.board { max-width: 820px; margin: 0 auto; }
+.heading { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.heading p { margin-top: 3px; font-size: 13px; color: var(--muted); }
+.status, .demo { padding: 6px 10px; border-radius: 6px; font-size: 13px; font-weight: 650; }
+.status { margin-left: auto; background: #dde6ef; }
+.status::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: currentColor; }
+.demo { background: #fff0bd; color: #6b4b00; }
+[hidden] { display: none !important; }
+.notice { font-size: 13px; line-height: 1.6; padding: 10px 0 14px; min-height: 44px; color: var(--muted); }
+.overview { display: grid; grid-template-columns: 1.2fr 1fr; background: white; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.battery { padding: 20px; }
+.soc { font-size: 58px; font-weight: 650; line-height: 1.2; margin-top: 5px; }
+.unit { font-size: 15px; font-weight: 500; margin-left: 7px; color: var(--muted); }
+.battery-track { background: #e5edf5; height: 8px; border-radius: 3px; margin: 12px 0 16px; overflow: hidden; }
+#battery-fill { width: 0; height: 100%; background: #3384ca; }
+.battery-details { display: grid; gap: 8px; font-size: 13px; }
+.battery-details div { display: flex; justify-content: space-between; gap: 10px; }
+dt { color: var(--muted); }
+dd { overflow-wrap: anywhere; text-align: right; }
+.totals { display: grid; border-left: 1px solid var(--line); }
+.total { padding: 16px 20px; }
+.total + .total { border-top: 1px solid var(--line); }
+.total p { font-size: 36px; font-weight: 650; margin-top: 3px; }
+.input { color: var(--input); }
+.output { color: var(--output); }
+.port-section { margin-top: 22px; }
+.port-section > h2 { margin-bottom: 10px; }
+.ports { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.port { background: white; padding: 14px; border: 1px solid var(--line); border-bottom: 3px solid #9aabba; border-radius: 8px; }
+.port header { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.port h3 { margin: 0; font-size: 17px; }
+.direction { font-size: 12px; color: var(--muted); }
+.port[data-direction="in"] { border-bottom-color: var(--input); }
+.port[data-direction="out"] { border-bottom-color: var(--output); }
+.port[data-direction="in"] .direction { color: var(--input); }
+.port[data-direction="out"] .direction { color: var(--output); }
+.watts { margin: 16px 0 10px; text-align: right; font-size: 28px; font-weight: 650; }
+.port dl { display: grid; gap: 7px; font-size: 13px; }
+.port dl div { display: flex; justify-content: space-between; gap: 6px; }
+.footer { margin-top: 18px; border-top: 1px solid #cbd9e6; padding-top: 14px; }
+.footer dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 24px; font-size: 13px; }
+.footer dl div { display: flex; justify-content: space-between; gap: 8px; }
+.footer p { color: var(--muted); font-size: 12px; margin-top: 16px; }
+.soc, .total p, dd, .watts { font-variant-numeric: tabular-nums; }
+.board[data-freshness="live"] .status { background: #d8f0e9; color: #08644f; }
+.board[data-freshness="stale"] .status, .board[data-freshness="offline"] .status { background: #ffe2d7; color: #993c20; }
+.board[data-freshness="stale"] .notice, .board[data-freshness="offline"] .notice { color: #993c20; }
+.board:not([data-freshness="live"]) #battery-fill { background: #8b9dab; }
+@media (max-width: 560px) {
+  body { padding: 18px 12px; }
+  .ports { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .battery { padding: 16px 13px; }
+  .total { padding: 14px 12px; }
+  .soc { font-size: 46px; }
+  .total p { font-size: 29px; }
+  .battery-details div { display: block; }
+  .battery-details dd { text-align: left; margin-top: 3px; }
+  .footer dl { grid-template-columns: 1fr; gap: 9px; }
+  .demo { order: 3; }
+}
