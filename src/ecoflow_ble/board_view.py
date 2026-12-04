@@ -139,6 +139,9 @@ class BoardState:
                         candidates.append((field, value))
                     elif port in _PORTS and field in _PORT_FIELDS:
                         candidates.append(((port, field), value))
+                elif field == "cms_batt_temp" and port is None:
+                    if type(value) is int and -(1 << 31) <= value < (1 << 31):
+                        candidates.append((field, value))
                 elif field in _BATTERY_FIELDS and port is None:
                     if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
                         continue
@@ -226,6 +229,7 @@ class BoardState:
             "recording_bytes": self.recording_bytes if elapsed is not None else None,
             "battery": {
                 "soc_percent": self._value("cms_batt_soc", now),
+                "temperature_c": self._value("cms_batt_temp", now),
                 "state_code": self._value("cms_chg_dsg_state", now),
                 "charge_limit_percent": self._value("cms_max_chg_soc", now),
             },
@@ -380,13 +384,16 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
     battery = snapshot["battery"]
     soc, status, limit = (battery[key] for key in
                           ("soc_percent", "state_code", "charge_limit_percent"))
+    temperature = battery["temperature_c"]
     # State 0 is a local unplugged-device observation, not an official enum.
     status_text = {0: "Idle (0)", 1: "Discharging (1)", 2: "Charging (2)"}.get(status)
     if status_text is None:
         status_text = "—" if status is None else f"Unknown ({status})"
     status_style = "good" if status == 2 else "out" if status == 1 else "dim"
     rows = [[("EcoFlow RAPID Pro", "title")], [("─" * min(width, 24), "dim")], _join([
-        [(f"Battery {_number(soc)}%", "" if soc is not None else "dim")],
+        [(f"Battery {_number(soc)}%", "" if soc is not None else "dim"),
+         (f" · {temperature if temperature is not None else '—'}°C",
+          "" if temperature is not None else "dim")],
         [(status_text, status_style)],
         [(f"Limit {limit if limit is not None else '—'}%", "" if limit is not None else "dim")],
     ])]

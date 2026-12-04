@@ -85,6 +85,7 @@ def _public_snapshot(value):
            for key in ("recording_elapsed_seconds", "recording_bytes")},
         "battery": {
             "soc_percent": _number(battery.get("soc_percent"), minimum=0, maximum=100),
+            "temperature_c": _number(battery.get("temperature_c"), minimum=-(1 << 31), maximum=(1 << 31) - 1),
             "state_code": state if type(state) is int and 0 <= state <= 0xFFFFFFFF else None,
             "charge_limit_percent": _number(battery.get("charge_limit_percent"), minimum=0, maximum=100),
         },

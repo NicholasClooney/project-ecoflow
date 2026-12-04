@@ -99,7 +99,7 @@ def validate_observation(observation, *, unknown_limit=None):
             not observation["recognized_route"] or not 20 <= observation["length"] <= 4096):
         return None
     unknown, retained = observation["unknown_fields"], observation["retained_fields"]
-    if (type(unknown) is not list or type(retained) is not list or len(retained) > 25
+    if (type(unknown) is not list or type(retained) is not list or len(retained) > 30
             or (unknown_limit is None and len(unknown) > 4096)):
         return None
     if retained and not observation["recordable"]:

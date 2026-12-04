@@ -278,7 +278,7 @@ def candidate_event(event, data):
         if event == "battery_candidate" and name in battery:
             field, kind = battery[name]
             expected = dict(field=name, field_number=field, value_type=kind,
-                            wire_type=0 if kind == "uint32" else 5)
+                            wire_type=0 if kind in ("uint32", "int32") else 5)
         elif event == "power_candidate" and name in totals:
             kind = "float32"
             expected = dict(field=name, field_number=totals[name], unit="W")
@@ -294,7 +294,9 @@ def candidate_event(event, data):
             # Preserve the existing unknown-field skip, copying nothing from it.
             continue
         low, high = (0, 0xFFFFFFFF) if kind == "uint32" else (-3.4028234663852886e38, 3.4028234663852886e38)
-        if not number(item.get("value"), low, high, integer=kind == "uint32"):
+        if kind == "int32":
+            low, high = -(1 << 31), (1 << 31) - 1
+        if not number(item.get("value"), low, high, integer=kind in ("uint32", "int32")):
             return None
         reading = {"value": item["value"]}
         for key in {"field", "field_number", "unit", "port", "subfield_number", "value_type", "wire_type"}:

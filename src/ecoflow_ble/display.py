@@ -12,7 +12,12 @@ DISPLAY_ROUTE = bytes([0x02, 0x21, 0x01, 0x00, 0xFE, 0x15])
 TOTAL_FIELDS = {3: "pow_in_sum_w", 4: "pow_out_sum_w"}
 PORT_FIELDS = {852: "C1", 856: "C2", 853: "C3", 854: "C4", 855: "A1", 857: "Pogo"}
 PORT_VALUES = {1: ("usb_pow", "W"), 2: ("usb_vol", "V"), 3: ("usb_amp", "A")}
-BATTERY_FIELDS = {158: ("pow_get_bms", "float32"),
+BATTERY_FIELDS = {102: ("cms_batt_temp", "int32"),
+                  258: ("bms_min_cell_temp", "int32"),
+                  259: ("bms_max_cell_temp", "int32"),
+                  260: ("bms_min_mos_temp", "int32"),
+                  261: ("bms_max_mos_temp", "int32"),
+                  158: ("pow_get_bms", "float32"),
                   281: ("bms_chg_dsg_state", "uint32"),
                   282: ("cms_chg_dsg_state", "uint32"),
                   270: ("cms_max_chg_soc", "uint32")}
@@ -120,6 +125,8 @@ def _candidate_readings(raw, codecs):
                 name, value_type = BATTERY_FIELDS[field]
                 if value_type == "float32":
                     value = _float32(data, wire_type)
+                elif value_type == "int32":
+                    value = _int32(data, wire_type)
                 else:
                     if wire_type != 0:
                         raise ValueError("Changed uint32 wire type")
@@ -158,7 +165,7 @@ def candidate_power(raw, codecs):
 
 
 def candidate_battery(raw, codecs):
-    """Raw battery fields; [] means valid Display with all four fields absent.
+    """Raw battery fields; [] means valid Display with all candidate fields absent.
 
     None means invalid/unrecognized frame. Types follow the generic schema;
     P511 units, signs and state enums remain unverified.
@@ -170,6 +177,20 @@ def candidate_battery(raw, codecs):
 
 
 DISPLAY_ROUTE_TEXT = DISPLAY_ROUTE.hex(":").upper()
+
+
+def _int32(data, wire_type):
+    """Protobuf int32 uses a sign-extended varint, not zigzag encoding."""
+    if wire_type != 0:
+        raise ValueError("Changed int32 wire type")
+    value, end = _varint(data, 0)
+    if end != len(data):
+        raise ValueError("Trailing int32 bytes")
+    if value <= 0x7FFFFFFF:
+        return value
+    if 0xFFFFFFFF80000000 <= value <= 0xFFFFFFFFFFFFFFFF:
+        return value - (1 << 64)
+    raise ValueError("Out-of-range int32")
 
 
 def reviewed_scalar(field, wire_type, data, *, parent=None):
@@ -191,6 +212,8 @@ def reviewed_scalar(field, wire_type, data, *, parent=None):
         value = _float32(data, wire_type)
         if parent is None and field == 262 and not 0 <= value <= 100:
             raise ValueError("Out-of-range SOC")
+    elif value_type == "int32":
+        value = _int32(data, wire_type)
     else:
         if wire_type != 0:
             raise ValueError("Changed uint32 wire type")

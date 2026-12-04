@@ -224,7 +224,7 @@ class BoardViewTests(unittest.TestCase):
             "discharge_count": 0, "discharge_total_seconds": 0,
             "recording": True,
             "recording_elapsed_seconds": None, "recording_bytes": None,
-            "battery": {"soc_percent": 73.5, "state_code": 99, "charge_limit_percent": 80},
+            "battery": {"temperature_c": None, "soc_percent": 73.5, "state_code": 99, "charge_limit_percent": 80},
             "totals": {"input_w": 60, "output_w": 30},
             "ports": {
                 "C1": {"direction": None, "watts": None, "volts": None, "amps": None},

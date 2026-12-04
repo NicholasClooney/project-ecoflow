@@ -82,6 +82,7 @@ const context = {
                   discharge_summary: elements.get("discharge-summary").textContent,
                   session_elapsed: elements.get("session-elapsed").textContent,
                   monitored_total: elements.get("monitored-total").textContent,
+                  temperature: elements.get("temperature").textContent,
                   soc: elements.get("soc").textContent });
   }
   process.stdout.write(JSON.stringify(output));

@@ -68,6 +68,7 @@
   function hasTelemetry(data) {
     const battery = record(data.battery);
     const percent = (value) => isNumber(value) && value >= 0 && value <= 100;
+    if (isNumber(battery.temperature_c)) return true;
     if (percent(battery.soc_percent) || percent(battery.charge_limit_percent)) return true;
     if (Number.isInteger(battery.state_code) && battery.state_code >= 0 && battery.state_code <= 0xFFFFFFFF) return true;
     const totals = record(data.totals);
@@ -108,6 +109,7 @@
     if (freshness === "live" && (snapshot.connection !== "connected" || age === null || age > SAMPLE_STALE_SECONDS || !hasTelemetry(snapshot))) freshness = "stale";
     if (transportError || (receivedAt && elapsed > SILENCE_MS)) freshness = "stale";
     board.dataset.freshness = freshness;
+    field("temperature", freshness === "live" ? number(record(snapshot?.battery).temperature_c, 0) : UNKNOWN);
     const status = transportError ? "Disconnected" : freshness === "stale" && age !== null ? `Stale · ${Math.floor(age)}s` : labels[freshness];
     field("freshness", status);
     field("notice", transportError || messages[freshness]);

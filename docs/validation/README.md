@@ -22,3 +22,6 @@ certify future samples. Private captures and design drafts are not included.
 
 - [Input cycling and SOC discrepancy](2026-12-04-input-cycling-and-soc.md):
   summarized charge-limit observations, integration method and measurement limits.
+
+- [P511 temperature comparison](2026-12-04-p511-temperature.md): field #102
+  reported 48; the operator confirmed 48°C at one observed point.

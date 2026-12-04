@@ -25,7 +25,7 @@ def sample(**changes):
         "discharge_count": 0, "discharge_total_seconds": 0,
         "recording": False,
         "recording_elapsed_seconds": None, "recording_bytes": None,
-        "battery": {"soc_percent": 79.5, "state_code": 2, "charge_limit_percent": 80},
+        "battery": {"temperature_c": None, "soc_percent": 79.5, "state_code": 2, "charge_limit_percent": 80},
         "totals": {"input_w": 60, "output_w": 30.25},
         "ports": {"C1": {"direction": "in", "watts": 60, "volts": 20, "amps": 3},
                   "C2": {"direction": "out", "watts": 30.25, "volts": 15, "amps": -2},

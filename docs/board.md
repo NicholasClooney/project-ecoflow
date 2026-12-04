@@ -221,3 +221,19 @@ See the [official Serve command reference](https://tailscale.com/docs/reference/
   indicators describe different things.
 - **I want an offline demo.** Use `uv run ecoflow-board --demo`.
   The production web CLI deliberately rejects demo mode and demo URL queries.
+
+### Temperature candidate check
+
+Restart the board with `uv run ecoflow-board --record`, let it receive for
+30–60 seconds, then press `r` to stop recording. Existing Keychain identity is
+reused. Captures include raw signed int32 candidates `cms_batt_temp` (#102),
+`bms_min_cell_temp` / `bms_max_cell_temp` (#258/#259), and
+`bms_min_mos_temp` / `bms_max_mos_temp` (#260/#261), with explicit presence flags.
+These names come from the pinned upstream schema. P511 field #102 reported
+48 and the operator confirmed 48°C in a [single-point comparison](validation/2026-12-04-p511-temperature.md).
+The other four fields were absent; sensor locations remain unverified.
+The TUI shows temperature beside SOC; the web battery card shows the same
+`battery.temperature_c` snapshot value. It expires independently after five
+seconds and displays `—°C` when missing, stale, or disconnected. No warning
+threshold or temperature-based color is applied. `ecoflow-battery-sample` also prints the raw candidates or
+`absent` during its bounded capture. Missing values are never filled with zero.

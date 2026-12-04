@@ -61,4 +61,4 @@ class BatteryCandidateTests(unittest.TestCase):
                     if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("AA13"))
         rows = candidate_battery(bytes.fromhex(text), self.codecs)
         self.assertEqual({row["field"]: row["value"] for row in rows},
-                         {"cms_chg_dsg_state": 0, "cms_max_chg_soc": 100})
+                         {"cms_batt_temp": 0, "cms_chg_dsg_state": 0, "cms_max_chg_soc": 100})

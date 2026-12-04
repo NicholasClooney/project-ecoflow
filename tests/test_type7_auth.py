@@ -259,7 +259,10 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(rows), 2)
             self.assertEqual([item["value"] for item in rows[0]["readings"]], [-12.5, 0])
             self.assertEqual(rows[0]["presence"], dict(pow_get_bms=True, bms_chg_dsg_state=False,
-                                                     cms_chg_dsg_state=True, cms_max_chg_soc=False))
+                                                     cms_chg_dsg_state=True, cms_max_chg_soc=False,
+                                                     cms_batt_temp=False, bms_min_cell_temp=False,
+                                                     bms_max_cell_temp=False, bms_min_mos_temp=False,
+                                                     bms_max_mos_temp=False))
             self.assertEqual(rows[1]["readings"], [])
             self.assertFalse(any(rows[1]["presence"].values()))
             self.assertEqual([row["frame_sequence"] for row in rows], [0, 1])
