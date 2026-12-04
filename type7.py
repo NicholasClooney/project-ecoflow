@@ -1,0 +1,277 @@
+"""Explicit P511/Type7 public-key exchange only; never user authentication.
+
+This is a bounded protocol diagnostic, not telemetry support. No keydata, user
+ID, time sync, ACK, configuration, binding or firmware commands are used.
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from capture import Capture, default_path, positive_seconds
+from probe import inventory
+from scan import advertisement
+from upstream import UPSTREAM_COMMIT, load_codecs
+
+SERVICE = "00000001-0000-1000-8000-00805f9b34fb"
+WRITE = "00000002-0000-1000-8000-00805f9b34fb"
+NOTIFY = "00000003-0000-1000-8000-00805f9b34fb"
+TARGET_NAME = "EF-P510000"
+
+
+@dataclass(frozen=True, repr=False)
+class Identity:
+    device_id: str
+    serial: bytes
+
+
+def parse_identity(record, *, allow_initial_short=False):
+    """Recognize the measured fingerprint; do not infer model from a name alone."""
+    try:
+        raw = bytes.fromhex(record["manufacturer_data"]["46517"])
+        device_id = record["device_id"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Missing or invalid manufacturer identity evidence") from exc
+    initial_short = allow_initial_short and not record.get("name") and len(raw) == 24
+    if (not isinstance(device_id, str) or not device_id
+            or not (initial_short or (record.get("name") == TARGET_NAME and len(raw) == 40))
+            or raw[0] != 0x13 or raw[1:5] != b"P511" or raw[22] != 0xBE
+            or not raw[1:17].isascii() or not raw[1:17].isalnum()
+            or raw[13:17] != b"0000"):
+        raise ValueError("Advertisement does not match the measured P511/Type7 candidate")
+    return Identity(device_id.casefold(), raw[1:17])
+
+
+def identity_from_capture(path, selected_id):
+    matches = []
+    complete = False
+    with open(path, encoding="utf-8") as source:
+        for line in source:
+            row = json.loads(line)
+            if row.get("event") == "advertisement" and row.get("device_id", "").casefold() == selected_id.casefold():
+                matches.append(parse_identity(row, allow_initial_short=True))
+                complete |= row.get("name") == TARGET_NAME
+    if not complete or not matches or any(item != matches[0] for item in matches):
+        raise ValueError("Selected device lacks consistent P511 evidence in this capture")
+    return matches[0]
+
+
+def transport_handles(services):
+    candidates = [s for s in services if s["uuid"].lower() == SERVICE]
+    if len(candidates) != 1:
+        raise ValueError("Expected one exact 0001 service; no alternate transport is allowed")
+    chars = candidates[0]["characteristics"]
+    write = [c for c in chars if c["uuid"].lower() == WRITE and "write" in c["properties"]]
+    notify = [c for c in chars if c["uuid"].lower() == NOTIFY and "notify" in c["properties"]]
+    if len(write) != 1 or len(notify) != 1:
+        raise ValueError("Expected unambiguous write-with-response 0002 and notify 0003")
+    return write[0]["handle"], notify[0]["handle"]
+
+
+class ReplyFrames:
+    """Bounded framing; only CRC-checked unencrypted command envelopes qualify."""
+    def __init__(self, crc16):
+        self.crc16 = crc16
+        self.buffer = b""
+
+    def feed(self, chunk):
+        self.buffer += chunk
+        if len(self.buffer) > 8192:
+            raise ValueError("Notification reassembly exceeded limit")
+        replies = []
+        while self.buffer:
+            start = self.buffer.find(b"\x5a\x5a")
+            if start < 0:
+                self.buffer = self.buffer[-1:] if self.buffer.endswith(b"\x5a") else b""
+                break
+            self.buffer = self.buffer[start:]
+            if len(self.buffer) < 6:
+                break
+            length = int.from_bytes(self.buffer[4:6], "little")
+            if length < 2 or length > 4096:
+                raise ValueError("Unsupported command envelope length")
+            end = 6 + length
+            if len(self.buffer) < end:
+                break
+            frame, self.buffer = self.buffer[:end], self.buffer[end:]
+            if (frame[2:4] == b"\x00\x01"
+                    and self.crc16(frame[:-2]) == int.from_bytes(frame[-2:], "little")):
+                replies.append(frame[6:-2])
+        return replies
+
+
+def generate_exchange():
+    import ecdsa
+
+    private = ecdsa.SigningKey.generate(curve=ecdsa.SECP160r1)
+    public = private.get_verifying_key().to_string()
+    def validate_peer(raw):
+        peer = ecdsa.VerifyingKey.from_string(raw, curve=ecdsa.SECP160r1, validate_point=True)
+        # Validate an actual ECDH exchange, but do not retain or log the secret.
+        ecdsa.ECDH(ecdsa.SECP160r1, private, peer).generate_sharedsecret_bytes()
+    return public, validate_peer
+
+
+async def exchange_only(*, encode, crc16, generate, write, receive, emit):
+    public, validate_peer = generate()
+    if len(public) != 40:
+        raise ValueError("Expected a SECP160r1 public key")
+    request = encode(b"\x01\x00" + public)
+    emit("protocol_tx_attempt", stage="public_key_exchange", characteristic_uuid=WRITE,
+         hex=request.hex(), contains="ephemeral_public_key_only")
+    await write(request)
+    emit("protocol_tx_completed", stage="public_key_exchange")
+    frames = ReplyFrames(crc16)
+    while True:
+        for payload in frames.feed(await receive()):
+            if payload[:1] != b"\x01":
+                emit("unknown_frame", reason="not_a_public_key_reply", authenticated=False)
+                continue
+            # Fail closed for unreviewed status/curve IDs or changed layouts.
+            if len(payload) != 43 or payload[1:3] != b"\x00\x00":
+                raise ValueError("Public-key reply has an unreviewed status, curve or length")
+            validate_peer(payload[3:])
+            emit("protocol_stage", status="ecdh_reply_validated", authenticated=False,
+                 telemetry_available=False, next_stage="blocked_no_keydata_or_user_identity")
+            return
+
+
+class Inbox:
+    def __init__(self):
+        self.queue = asyncio.Queue(maxsize=128)
+        self.ready = asyncio.Event()
+        self.error = None
+
+    def fail(self, error):
+        if self.error is None:
+            self.error = error
+        self.ready.set()
+
+    def feed(self, raw):
+        if len(raw) > 4096 or self.queue.full():
+            self.fail(ValueError("Notification capture exceeded bounds"))
+            return
+        self.queue.put_nowait(raw)
+        self.ready.set()
+
+    async def receive(self):
+        while self.queue.empty() and self.error is None:
+            await self.ready.wait()
+            self.ready.clear()
+        if self.error is not None:
+            raise self.error
+        return self.queue.get_nowait()
+
+
+async def session(expected, log, *, discover, open_client, codecs, generate, timeout):
+    log.emit("session_start", mode="p511_type7_key_exchange", upstream_commit=UPSTREAM_COMMIT,
+             authenticated=False, firmware_source="user_report_6.1.0.1_not_verified")
+    device, fresh = await discover(expected.device_id)
+    if parse_identity(fresh) != expected:
+        raise ValueError("Fresh advertisement differs from the selected evidence identity")
+    inbox = Inbox()
+    def disconnected(_):
+        inbox.fail(ConnectionError("Device disconnected during key exchange"))
+
+    async with open_client(device, disconnected) as client:
+        async with timeout():
+            services = inventory(client.services)
+            log.emit("gatt", services=services)
+            write_handle, notify_handle = transport_handles(services)
+            def notification(_, data):
+                try:
+                    raw = bytes(data)
+                    log.emit("raw", operation="notification", direction="rx", service_uuid=SERVICE,
+                             characteristic_uuid=NOTIFY, hex=raw.hex(), decoded=False, authenticated=False)
+                    inbox.feed(raw)
+                except Exception as exc:
+                    inbox.fail(exc)
+
+            await client.start_notify(notify_handle, notification)
+            sent = False
+            async def write_once(raw):
+                nonlocal sent
+                if sent:
+                    raise RuntimeError("Only one public-key exchange write is permitted")
+                sent = True
+                await client.write_gatt_char(write_handle, raw, response=True)
+
+            await exchange_only(encode=codecs.encode, crc16=codecs.crc16, generate=generate,
+                                write=write_once, receive=inbox.receive, emit=log.emit)
+    log.emit("session_end", status="preauth_only", authenticated=False, telemetry_available=False,
+             app_verified=False)
+
+
+async def run(args, expected, codecs, log):
+    from bleak import BleakClient, BleakScanner
+
+    async def discover(identifier):
+        found = {}
+        def selected(device, data):
+            if device.address.casefold() != identifier:
+                return False
+            found["record"] = advertisement(device, data)
+            return data.local_name == TARGET_NAME
+        device = await BleakScanner.find_device_by_filter(selected, timeout=args.timeout)
+        if device is None:
+            raise ConnectionError("Selected candidate was not rediscovered with its expected name")
+        return device, found["record"]
+
+    @asynccontextmanager
+    async def open_client(device, disconnected):
+        client = BleakClient(device, disconnected_callback=disconnected, pair=False)
+        try:
+            await asyncio.wait_for(client.connect(), args.timeout)
+            yield client
+        finally:
+            # Disconnect clears subscription. No retry, auto-reconnect or stop-notify
+            # transaction is scheduled by this adapter.
+            await asyncio.wait_for(client.disconnect(), 5)
+
+    await session(expected, log, discover=discover, open_client=open_client, codecs=codecs,
+                  generate=generate_exchange, timeout=lambda: asyncio.timeout(args.timeout))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Pinned P511/Type7 pre-auth diagnostic; default is offline validation only")
+    parser.add_argument("--device", required=True, help="Exact local UUID selected from the existing scan")
+    parser.add_argument("--evidence", required=True, help="Existing local scan JSONL; serial is read privately, never printed")
+    parser.add_argument("--upstream", required=True, help=f"Local ha-ef-ble checkout at {UPSTREAM_COMMIT}")
+    parser.add_argument("--execute-key-exchange", action="store_true", help="Explicit live mode: one connection, subscription, public-key request only")
+    parser.add_argument("--timeout", type=positive_seconds, default=10, help="Per-phase bound, at most 30 seconds; cleanup bound is 5 seconds")
+    parser.add_argument("--output", help="New private JSONL capture path")
+    args = parser.parse_args()
+    if args.timeout > 30:
+        parser.error("--timeout cannot exceed 30 seconds")
+    try:
+        expected = identity_from_capture(args.evidence, args.device)
+        codecs = load_codecs(args.upstream)
+        # Import the optional dependency before any Bluetooth operation.
+        import ecdsa  # noqa: F401
+        if not args.execute_key_exchange:
+            print("Offline evidence/codecs validated; no Bluetooth operations. Telemetry remains unavailable.")
+            return
+        path = args.output or default_path("type7-preauth")
+        with Capture(path) as log:
+            print(f"Private evidence: {path}", file=sys.stderr)
+            try:
+                asyncio.run(run(args, expected, codecs, log))
+            except KeyboardInterrupt:
+                log.emit("session_end", status="interrupted", authenticated=False)
+                raise SystemExit(130)
+            except Exception as exc:
+                # Do not serialize third-party exception messages, which may contain
+                # raw protocol bytes or identifiers. The private raw events remain.
+                log.emit("error", error_type=type(exc).__name__, authenticated=False)
+                print(f"Key exchange stopped: {type(exc).__name__}; no telemetry validation.", file=sys.stderr)
+                raise SystemExit(1)
+        print("Pre-auth public-key exchange ended; no user authentication or telemetry validation.")
+    except (OSError, ValueError, ImportError) as exc:
+        parser.exit(1, f"Offline preflight failed ({type(exc).__name__}); check evidence, optional dependencies and pinned checkout.\n")
+
+
+if __name__ == "__main__":
+    main()

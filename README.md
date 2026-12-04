@@ -6,7 +6,10 @@ A small Python CLI for inspecting an EcoFlow RAPID Pro **20,000mAh / 230W**
 **RAPID Pro 230W telemetry compatibility is unverified.** This version scans
 advertisements and inventories GATT. It recognizes transport UUID hints, but
 does not authenticate, subscribe to, or decode the proprietary EcoFlow protocol.
-The only implemented telemetry profile is the Bluetooth standard Battery
+An optional, explicitly invoked P511/Type7 **pre-auth public-key exchange** is
+available for the exact locally evidenced candidate; it does not authenticate
+the user or provide telemetry (see below). The only implemented telemetry
+profile is the Bluetooth standard Battery
 Service, if the selected device exposes a single readable Battery Level.
 That profile supplies integer SOC only; it does not supply input/output power
 or per-port V/A/W. Missing values remain `null` / absent, never fabricated zeroes.
@@ -44,8 +47,10 @@ uv run python protocol.py captures/gatt.jsonl
 
 The default probe performs discovery and GATT enumeration only. It saves all
 service/characteristic/descriptor UUIDs, handles and properties without reading
-arbitrary characteristic values. No control, firmware, authentication, CCCD or
-other GATT write API is used anywhere in this version. Scanning uses Bleak's
+arbitrary characteristic values. The scan and default probe do not use control,
+firmware, authentication, CCCD or other GATT writes. The separate optional
+`type7.py` has the narrow subscription/public-key-write scope documented below.
+Scanning uses Bleak's
 active scanning mode (macOS does not support passive scanning).
 
 `scan.py --service-uuid UUID` is a repeatable optional filter. macOS 12.0–12.2
@@ -118,6 +123,71 @@ such claims. Future support requires raw advertisements/GATT from the selected
 device, a justified read-only handshake and telemetry mapping, and a fresh App
 comparison. Only then should a narrowly scoped authentication/subscription
 implementation and any necessary crypto/protobuf dependency be added.
+
+## Optional P511/Type7 pre-auth diagnostic
+
+This path is for the exact `EF-P51<serial-suffix>` candidate only. Existing local capture
+evidence contains a 40-byte manufacturer record under company ID `0xB5B5`,
+protocol byte `0x13`, serial prefix `P511` and flags `0xBE`. Applying the upstream
+advertisement parser gives encryption type 7. The measured `0001` service has
+write-with-response `0002` and notify `0003`; the additional `0005/0006/0007`
+transport is not used. No BAS was found on this candidate. These observations
+support a bounded protocol diagnostic, not a claim of firmware compatibility.
+
+Use Python 3.13+ and an operator-supplied local checkout of
+[ha-ef-ble at fb709a6](https://github.com/rabits/ha-ef-ble/tree/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1).
+Only five pure codec source files are loaded after SHA-256 verification. Package
+initializers, HA integration, Connection/DeviceBase/UnsupportedDevice, diagnostics,
+protobuf and `keydata` are not imported. No upstream files are copied into this
+repository. Preserve that checkout's Apache-2.0 license and any applicable notices.
+
+```sh
+uv sync --python 3.13 --extra type7
+uv run python type7.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
+  --evidence '/path/to/private/scan.jsonl' --upstream '/path/to/pinned/ha-ef-ble'
+```
+
+The command above is **offline only**: validate identity evidence, dependency
+availability and codec hashes. It does not scan or connect. A changed source file
+fails before it can execute. `ECOFLOW_TEST_UPSTREAM=/path/to/pinned/ha-ef-ble
+uv run python -m unittest discover -s tests -v` additionally tests the actual
+upstream codecs and local ECDH point validation, without Bluetooth.
+
+Only after an explicit live-test instruction, a runner may add
+`--execute-key-exchange --timeout 10 --output captures/type7-preauth.jsonl`.
+That mode rediscovers the exact selected local UUID and requires its full
+serial and fingerprint to match the private evidence. It makes one connection,
+checks the exact service/characteristic properties, subscribes to `0003`, and
+sends **one** unencrypted Type7 command containing a fresh SECP160r1 public key
+(`01 00` plus 40 public-key bytes) to `0002` with response. Raw notifications are
+stored with UTC timestamps before parsing. CRC-invalid and foreign envelopes
+never become a successful exchange. The only accepted reply is the reviewed
+43-byte layout with status 0, curve selector 0 and a valid SECP160r1 point;
+other status/curve/layout values stop the attempt, without fallback or retry.
+The status/curve restriction is conservative and has not been tested on the bank.
+
+The run stops after validating the reply. There is **no** key-info request,
+user-ID authentication, automatic time sync/ACK, configuration, binding, port
+control or firmware message. Cleanup disconnects the one client; success is
+logged only after cleanup. Discovery, connection and exchange each have a
+`--timeout` bound (maximum 30 seconds), plus a five-second disconnect bound.
+There is no reconnect. If the OS presents a pairing request, cancel and stop.
+
+Neither an account User ID nor a password/token is accepted by this phase.
+The ephemeral private/shared keys are not logged or saved; the logged request
+contains a public key only. `preauth_only` is not authenticated or validated
+telemetry. Unknown raw notifications remain unknown, even if a command resembles
+the 320W charger's telemetry. Full Type7 authentication would additionally need
+a justified session-key derivation source and the owner's legitimate account
+identity supplied privately. The upstream implementation uses `keydata`; this
+project neither reads nor redistributes that table. Those later stages require
+separate review and explicit instruction.
+
+The stock unknown-device diagnostic path is not used: its
+[UnsupportedDevice.data_parse](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/custom_components/ef_ble/eflib/devices/unsupported.py)
+can call `TimeCommands.async_send_all()` and send UTC/RTC updates. P521's fixed
+`homeassistant` identity, lowercase auth token and `DisplayPropertyUpload`
+mapping also remain specific to its 320W adapter; none are assumed for P511.
 
 ## Offline checks
 

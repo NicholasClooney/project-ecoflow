@@ -9,10 +9,14 @@ description = "Evidence-first, read-only BLE inspection for EcoFlow RAPID Pro"
 requires-python = ">=3.11"
 dependencies = ["bleak>=1.1,<4"]
 
+[project.optional-dependencies]
+type7 = ["ecdsa~=0.19", "pycryptodome~=3.23"]
+
 [project.scripts]
 ecoflow-scan = "scan:main"
 ecoflow-probe = "probe:main"
 ecoflow-inspect = "protocol:main"
+ecoflow-type7 = "type7:main"
 
 [tool.setuptools]
-py-modules = ["scan", "probe", "protocol", "capture"]
+py-modules = ["scan", "probe", "protocol", "capture", "type7", "upstream"]
