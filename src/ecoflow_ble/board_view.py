@@ -209,8 +209,16 @@ def _debug_rows(state, *, now, width):
     if state.diagnostics is None:
         return rows + [[("Diagnostics unavailable", "dim")]]
     snapshot = state.diagnostics.snapshot(now=now)
-    rows.append([(f"Received {snapshot['received']} · Rate {snapshot['rate_hz']:.1f} Hz"
+    bound = ">=" if snapshot.get('rate_hz_is_lower_bound') else ""
+    rows.append([(f"Received {snapshot['received']} · Rate {bound}{snapshot['rate_hz']:.1f} Hz"
                   f" · Parse failures {snapshot['parse_failures']}", "")])
+    overflow = snapshot.get('overflow', {})
+    omitted = [f"{label} {overflow[key]}" for key, label in (
+        ('route_observations', 'route obs'), ('field_observations', 'field obs'),
+        ('field_entries', 'field entries'), ('rate_samples', 'rate samples'),
+    ) if overflow.get(key, 0) > 0]
+    if omitted:
+        rows.append([("Stats omitted: " + " · ".join(omitted), "dim")])
 
     def group(title, entries, describe, budget):
         rows.append([(title, "title")])

@@ -354,6 +354,47 @@ class BoardDebugTests(unittest.TestCase):
         self.assertIn("last 12.0s ago", later)
         self.assertIn("Stale", later)
 
+    def test_overflow_marks_rate_lower_bound_and_reports_omitted_observations(self):
+        normal = render(self.state)
+        public_snapshot = self.state.snapshot(now=10)
+        self.data.update(rate_hz_is_lower_bound=True, overflow={
+            'route_observations': 2, 'field_observations': 3,
+            'field_entries': 1910, 'rate_samples': 5,
+        })
+        self.assertEqual(render(self.state), normal)
+        self.assertEqual(self.state.snapshot(now=10), public_snapshot)
+        self.state.debug_visible = True
+        for width in (12, 32, 80, 100):
+            with self.subTest(width=width):
+                plain = render(self.state, width=width)
+                colored = render(self.state, width=width, color=True)
+                flattened = ' '.join(plain.split())
+                for text in ('Rate >=2.5 Hz', 'Stats omitted:', 'route obs 2',
+                             'field obs 3', 'field entries 1910', 'rate samples 5'):
+                    self.assertIn(text, flattened)
+                self.assertEqual(ANSI.sub('', colored), plain)
+                self.assertTrue(all(len(line) <= width for line in plain.splitlines()))
+        self.assertEqual(self.state.snapshot(now=10), public_snapshot)
+
+    def test_rate_becomes_exact_again_while_historical_omissions_remain_visible(self):
+        self.state.debug_visible = True
+        before = render(self.state)
+        self.data.update(rate_hz_is_lower_bound=False, overflow={
+            'route_observations': 0, 'field_observations': 0,
+            'field_entries': 0, 'rate_samples': 0,
+        })
+        self.assertEqual(render(self.state), before)
+        self.data['overflow']['rate_samples'] = 7
+        self.data['rate_hz_is_lower_bound'] = True
+        self.assertIn('Rate >=2.5 Hz', render(self.state))
+        self.data['rate_hz_is_lower_bound'] = False
+        after = render(self.state)
+        self.assertIn('Rate 2.5 Hz', after)
+        self.assertNotIn('>=', after)
+        self.assertIn('Stats omitted: rate samples 7', after)
+        self.assertNotIn('route obs', after)
+        self.assertNotIn('field obs', after)
+
     def test_missing_diagnostics_and_empty_lists_are_explicit(self):
         self.state.debug_visible = True
         self.state.diagnostics = None
