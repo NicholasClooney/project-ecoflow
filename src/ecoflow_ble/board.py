@@ -504,9 +504,71 @@ def demo(state, *, now, emit=None):
     ]))
 
 
+@contextmanager
+def persisted_statistics(state, *, state_root, device_identity, now=time.monotonic,
+                         warning=None):
+    """Hold the selected device lock through restore, monitoring and final save."""
+    from ecoflow_ble.board_state_store import BoardStateStore, StateStoreError
+    warning = warning or (lambda message: print(message, file=sys.stderr))
+    with BoardStateStore(state_root, device_identity) as store:
+        saved = store.load()
+        state.restore_totals(saved)
+        if store.recovery_warning:
+            warning(store.recovery_warning)
+
+        def checkpoint():
+            nonlocal saved
+            current = state.totals(now=now())
+            if current != saved:
+                store.save(current)
+                saved = current
+
+        interrupted = False
+        try:
+            yield checkpoint
+        except BaseException:
+            interrupted = True
+            raise
+        finally:
+            try:
+                checkpoint()
+            except StateStoreError:
+                if not interrupted:
+                    raise
+                # Preserve cancellation, Ctrl-C and the original session error.
+                warning("Board statistics could not be saved; the previous checkpoint was preserved.")
+
+
+async def with_checkpoints(operation, *, checkpoint, sleep=asyncio.sleep, warning=None):
+    """Checkpoint every minute and settle the timer before releasing its store."""
+    from ecoflow_ble.board_state_store import StateStoreError
+    from ecoflow_ble.type7 import finish_cleanup
+    warning = warning or (lambda message: print(message, file=sys.stderr))
+
+    async def periodically():
+        warned = False
+        while True:
+            await sleep(60)
+            try:
+                checkpoint()
+            except StateStoreError:
+                if not warned:
+                    warning("Board statistics checkpoint failed; monitoring continues and saving will be retried.")
+                    warned = True
+
+    timer = asyncio.create_task(periodically())
+    try:
+        return await operation()
+    finally:
+        async def stop_timer():
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+        await finish_cleanup(stop_timer)
+
+
 def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
          load_primitives=None, output=None, environment=None, choose_identity=None,
-         identity_interactive=None, open_account=None):
+         identity_interactive=None, open_account=None, state_root="captures/board-state"):
     parser = argparse.ArgumentParser(description="Live receive-only P511 board; q, Esc or Ctrl-C stops and disconnects.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="Synthetic offline board; no BLE, identity or Keychain")
@@ -514,6 +576,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     mode.add_argument("--clear-id", action="store_true", help="Delete only this board's Keychain identity and exit")
     mode.add_argument("--replace-id", action="store_true", help="Replace this board's Keychain identity with hidden input and exit")
     mode.add_argument("--temporary-id", action="store_true", help="Hidden input for this run only; never access Keychain")
+    mode.add_argument("--reset-stats", action="store_true", help="Reset selected device statistics offline; no BLE or Keychain")
     web = parser.add_mutually_exclusive_group()
     web.add_argument("--web", action="store_true", help="Run terminal and HTTP together (default; 127.0.0.1:8473)")
     web.add_argument("--web-only", action="store_true", help="Run HTTP board without terminal UI; Ctrl-C stops")
@@ -534,12 +597,12 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         parser.error("Use timeout <=30 and width >=1")
     if args.once and not args.demo:
         parser.error("--once requires --demo")
-    offline = args.demo or args.check or args.clear_id or args.replace_id
+    offline = args.demo or args.check or args.clear_id or args.replace_id or args.reset_stats
     web_enabled = not args.no_web and not offline
     if args.web_port is not None and (not web_enabled or not 1 <= args.web_port <= 65535):
         parser.error("--web-port requires live web mode and a port from 1 to 65535")
     if (args.web or args.web_only) and offline:
-        parser.error("--web/--web-only cannot be combined with --demo, --check, --clear-id or --replace-id")
+        parser.error("--web/--web-only cannot be combined with --demo, --check, --clear-id, --replace-id or --reset-stats")
     if args.web_only and args.width is not None:
         parser.error("--width requires a terminal; omit it with --web-only")
     output = output or sys.stdout
@@ -587,6 +650,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
             output.flush()
         return
 
+    from ecoflow_ble.board_state_store import BoardStateStore, StateStoreError
     from ecoflow_ble.keychain import KeychainError, MacKeychain, acquire_identity
     from ecoflow_ble.type7_auth import encrypted_session, private_user_id
     from ecoflow_ble.type7 import reject_wire_debug_logging, run
@@ -610,66 +674,76 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
             return
         evidence, path = private_sample_paths(args.evidence, args.output)
         expected = selected_identity(evidence, args.device)
-        codecs = (load_primitives or load_session_primitives)(args.upstream)
+        if args.reset_stats:
+            with BoardStateStore(state_root, expected.device_id) as statistics:
+                statistics.reset()
+                if statistics.recovery_warning:
+                    print(statistics.recovery_warning, file=sys.stderr)
+            print("Selected device board statistics reset.", file=output)
+            return
         if args.check:
+            (load_primitives or load_session_primitives)(args.upstream)
             print("Offline board validation passed; no Bluetooth, identity prompt or Keychain access.", file=output)
             return
-        reject_wire_debug_logging()
-        user_id = None
-        runner_task = None
-        def prepare():
-            nonlocal user_id
-            if user_id is not None:
-                return
-            # Runner cancels the CLI root, while present collects in a child.
-            # Inspect both after installing the handler, before any Keychain or
-            # prompt access. A pending root cancellation must not start identity
-            # preparation even if the child has not received cancellation yet.
-            with interruptible_identity(cancelled=lambda: runner_task is not None and runner_task.cancelling()):
-                if args.temporary_id:
-                    user_id = acquire_identity(read=None, write=None, prompt=prompt, temporary=True)
-                else:
-                    store = make_keychain()
-                    user_id = acquire_identity(read=store.read, write=store.write, prompt=first_prompt)
+        with persisted_statistics(state, state_root=state_root,
+                                  device_identity=expected.device_id) as checkpoint:
+            codecs = (load_primitives or load_session_primitives)(args.upstream)
+            reject_wire_debug_logging()
+            user_id = None
+            runner_task = None
+            def prepare():
+                nonlocal user_id
+                if user_id is not None:
+                    return
+                # Runner cancels the CLI root, while present collects in a child.
+                # Inspect both after installing the handler, before any Keychain or
+                # prompt access. A pending root cancellation must not start identity
+                # preparation even if the child has not received cancellation yet.
+                with interruptible_identity(cancelled=lambda: runner_task is not None and runner_task.cancelling()):
+                    if args.temporary_id:
+                        user_id = acquire_identity(read=None, write=None, prompt=prompt, temporary=True)
+                    else:
+                        store = make_keychain()
+                        user_id = acquire_identity(read=store.read, write=store.write, prompt=first_prompt)
 
-        async def driver(**kwargs):
-            return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
-                                           listen_seconds=None, phase_seconds=args.timeout,
-                                           telemetry_diagnostics=True, **kwargs)
+            async def driver(**kwargs):
+                return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
+                                               listen_seconds=None, phase_seconds=args.timeout,
+                                               telemetry_diagnostics=True, **kwargs)
 
-        async def operation(emit):
-            try:
-                # Resolve first-use identity before discovery or any connection.
-                # The existing session prepare seam is retained as an idempotent guard.
-                prepare()
-                await (run_session or run)(args, expected, codecs, SimpleNamespace(emit=emit),
-                    driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
-            finally:
-                recorder.close()
+            async def operation(emit):
+                try:
+                    # Resolve first-use identity before discovery or any connection.
+                    # The existing session prepare seam is retained as an idempotent guard.
+                    prepare()
+                    await (run_session or run)(args, expected, codecs, SimpleNamespace(emit=emit),
+                        driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
+                finally:
+                    recorder.close()
 
-        with BoardRecorder(state) as recorder:
-            if terminal is not None:
-                terminal.on_record = recorder.toggle
-            def start_recording():
-                if args.record or args.output:
-                    recorder.start(path if args.output else None)
-            async def execute():
-                nonlocal runner_task
-                runner_task = asyncio.current_task()
-                if web_enabled:
-                    return await run_web_board(operation, state=state, terminal=terminal,
-                        record=recorder.emit, port=args.web_port or 8473,
-                        live_step_seconds=args.live_step_seconds, output=output, prepare=prepare,
-                        start_recording=start_recording)
-                prepare()
-                start_recording()
-                return await run_board(operation, state=state, terminal=terminal,
-                                       record=recorder.emit)
-            asyncio.run(execute())
-    except (KeyboardInterrupt, IdentityCancelled):
+            with BoardRecorder(state) as recorder:
+                if terminal is not None:
+                    terminal.on_record = recorder.toggle
+                def start_recording():
+                    if args.record or args.output:
+                        recorder.start(path if args.output else None)
+                async def execute():
+                    nonlocal runner_task
+                    runner_task = asyncio.current_task()
+                    if web_enabled:
+                        return await run_web_board(operation, state=state, terminal=terminal,
+                            record=recorder.emit, port=args.web_port or 8473,
+                            live_step_seconds=args.live_step_seconds, output=output, prepare=prepare,
+                            start_recording=start_recording)
+                    prepare()
+                    start_recording()
+                    return await run_board(operation, state=state, terminal=terminal,
+                                           record=recorder.emit)
+                asyncio.run(with_checkpoints(execute, checkpoint=checkpoint))
+    except (KeyboardInterrupt, IdentityCancelled, asyncio.CancelledError):
         print("Board stopped by user.", file=sys.stderr)
         raise SystemExit(130)
-    except (WebBindError, IdentitySetupError) as exc:
+    except (WebBindError, IdentitySetupError, StateStoreError) as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)
     except CleanupError:
