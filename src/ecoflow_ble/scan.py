@@ -5,7 +5,7 @@ import asyncio
 import json
 import sys
 
-from capture import Capture, default_path, positive_seconds
+from ecoflow_ble.capture import Capture, default_path, positive_seconds
 
 
 def advertisement(device, data):

@@ -10,9 +10,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from type7 import (Inbox, NOTIFY, SERVICE, TARGET_NAME, WRITE, ReplyFrames, exchange_only,
+from ecoflow_ble.type7 import (Inbox, NOTIFY, SERVICE, TARGET_NAME, WRITE, ReplyFrames, exchange_only,
                    generate_exchange, identity_from_capture, parse_identity, session, transport_handles)
-from upstream import load_codecs
+from ecoflow_ble.upstream import load_codecs
 
 
 def advertisement_record(**overrides):

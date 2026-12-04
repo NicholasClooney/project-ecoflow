@@ -12,10 +12,10 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import Capture, private_sample_paths
-from discovery import discover_selected
-from type7 import parse_identity, session
-from type7_auth import power_summary
+from ecoflow_ble.capture import Capture, private_sample_paths
+from ecoflow_ble.discovery import discover_selected
+from ecoflow_ble.type7 import parse_identity, session
+from ecoflow_ble.type7_auth import power_summary
 from test_type7 import advertisement_record, unexpected
 from test_discovery import delivery
 from fixtures.scanner import scanner_boundary
@@ -35,18 +35,22 @@ def project():
 class SampleStorageTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("ECOFLOW_TEST_UPSTREAM"), "optional pinned checkout not supplied")
     def test_check_entry_validates_offline_without_prompt_or_new_capture(self):
-        repository = Path(__file__).resolve().parents[1]
         with project() as root:
             (root / "captures").mkdir()
             evidence = root / "captures" / "scan.jsonl"
             evidence.write_text(json.dumps(advertisement_record()) + "\n")
-            result = subprocess.run([sys.executable, "-c", "from type7_auth import sample_main; sample_main()",
-                "--device", "SELECTED-ID", "--evidence", "captures/scan.jsonl", "--upstream",
-                os.environ["ECOFLOW_TEST_UPSTREAM"], "--check"],
-                env=dict(os.environ, PYTHONPATH=str(repository)), capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("no identity prompt, Bluetooth or account network access", result.stdout)
-            self.assertEqual(list((root / "captures").iterdir()), [evidence])
+            commands = [[str(Path(sys.executable).parent / name)] for name in
+                        ["ecoflow-sample", "ecoflow-battery-sample"]]
+            commands.append([sys.executable, "-m", "ecoflow_ble.battery_sample"])
+            for command in commands:
+                with self.subTest(command=command):
+                    result = subprocess.run(command + ["--device", "SELECTED-ID", "--evidence",
+                        "captures/scan.jsonl", "--upstream", os.environ["ECOFLOW_TEST_UPSTREAM"], "--check"],
+                        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("no identity prompt, Bluetooth or account network access", result.stdout)
+                    self.assertEqual(list((root / "captures").iterdir()), [evidence])
 
     def test_existing_evidence_and_new_output_are_private_and_never_overwritten(self):
         with project() as root:

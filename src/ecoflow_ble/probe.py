@@ -6,8 +6,8 @@ import json
 import sys
 import time
 
-from capture import Capture, default_path, positive_seconds
-from protocol import BAS, BATTERY_LEVEL, UnsupportedProtocol, battery_characteristic, decode_battery, identify
+from ecoflow_ble.capture import Capture, default_path, positive_seconds
+from ecoflow_ble.protocol import BAS, BATTERY_LEVEL, UnsupportedProtocol, battery_characteristic, decode_battery, identify
 
 
 def inventory(services):
@@ -91,7 +91,7 @@ async def run(args, log):
 
 def main():
     parser = argparse.ArgumentParser(description="Inspect GATT. Proprietary RAPID Pro 230W telemetry is not yet supported.")
-    parser.add_argument("--device", required=True, help="Exact identifier from scan.py; CoreBluetooth UUID on macOS")
+    parser.add_argument("--device", required=True, help="Exact identifier from ecoflow-scan; CoreBluetooth UUID on macOS")
     parser.add_argument("--timeout", type=positive_seconds, default=30)
     parser.add_argument("--service-uuid", action="append", default=[], help="Optional filter for the discovery rescan; repeatable")
     parser.add_argument("--capture", choices=["battery-service"], help="Explicitly read standard BAS SOC; no proprietary auth/subscribe")

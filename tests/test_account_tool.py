@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 
-from account_tool import MAX_BYTES, TEXT_RESULT_RENDERER, harden_page, main, prepare_and_open
+from ecoflow_ble.account_tool import MAX_BYTES, TEXT_RESULT_RENDERER, harden_page, main, prepare_and_open
 
 
 def unchanged(page):
@@ -95,7 +95,7 @@ element('region').value = 'auto';
 
     def test_command_rejects_account_arguments_without_echoing_them(self):
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parents[1] / "account_tool.py"),
+            [sys.executable, "-m", "ecoflow_ble.account_tool",
              "--user-id", "synthetic-private-value"],
             capture_output=True, text=True,
         )

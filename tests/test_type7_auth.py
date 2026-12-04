@@ -16,10 +16,10 @@ from contextlib import asynccontextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import Capture
-from type7 import NOTIFY, SERVICE, WRITE, parse_identity, session
-from type7_auth import encrypted_session, private_user_id, session_exchange, strict_packet, validate_user_id
-from upstream import load_codecs, load_session_primitives
+from ecoflow_ble.capture import Capture
+from ecoflow_ble.type7 import NOTIFY, SERVICE, WRITE, parse_identity, session
+from ecoflow_ble.type7_auth import encrypted_session, private_user_id, session_exchange, strict_packet, validate_user_id
+from ecoflow_ble.upstream import load_codecs, load_session_primitives
 from test_type7 import advertisement_record, unexpected, wire
 from test_soc import display_frame, soc_field
 from fixtures.display import message, numeric, varint
@@ -45,7 +45,7 @@ class IdentityInputTests(unittest.TestCase):
     def test_wire_debug_logging_is_rejected_before_bleak_import_or_any_radio_capability(self):
         script = """
 import asyncio, builtins, logging, os
-from type7 import run
+from ecoflow_ble.type7 import run
 mode = os.environ['TEST_DEBUG_MODE']
 if mode == 'root':
     logging.getLogger().setLevel(logging.DEBUG)
@@ -591,7 +591,7 @@ builtins.__import__ = guarded
 def no_prompt(*args, **kwargs):
     raise AssertionError('Identity prompt in offline mode')
 getpass.getpass = no_prompt
-from type7_auth import main
+from ecoflow_ble.type7_auth import main
 main()
 """
             result = subprocess.run([sys.executable, "-c", script, "--device", "SELECTED-ID",
@@ -603,7 +603,7 @@ main()
             self.assertNotIn("SELECTED-ID", result.stdout + result.stderr)
 
     def test_normal_cli_entry_records_power_and_reports_empty_capture_without_extra_writes(self):
-        import type7_auth
+        from ecoflow_ble import type7_auth
         for has_power in [False, True]:
             with self.subTest(has_power=has_power), tempfile.TemporaryDirectory() as directory:
                 f = self.fixture()
@@ -626,7 +626,7 @@ main()
                 type7_auth.run = offline_run
                 type7_auth.private_user_id = lambda: f.user_id
                 type7_auth.load_session_primitives = lambda _: f.codecs
-                sys.argv = ['type7_auth.py', '--device', 'SELECTED-ID', '--evidence', str(evidence),
+                sys.argv = ['ecoflow-type7-session', '--device', 'SELECTED-ID', '--evidence', str(evidence),
                             '--upstream', os.environ['ECOFLOW_TEST_UPSTREAM'], '--execute-session',
                             '--authenticate-owned-account', '--listen-seconds', '0.000001', '--output', str(output)]
                 terminal = io.StringIO()
@@ -647,7 +647,7 @@ main()
                 self.assertEqual(len(f.writes), 4)
 
     def test_discovery_cli_never_prompts_or_enters_the_session_driver(self):
-        import type7_auth
+        from ecoflow_ble import type7_auth
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / "scan.jsonl"
             evidence.write_text(json.dumps(advertisement_record()) + "\n")
@@ -656,7 +656,7 @@ main()
                 recorder.emit("session_end", status="target_discovered", authenticated=False)
             original = type7_auth.run_discovery, type7_auth.run, type7_auth.private_user_id, sys.argv
             type7_auth.run_discovery, type7_auth.run, type7_auth.private_user_id = discover, unexpected, unexpected
-            sys.argv = ["type7_auth.py", "--device", "SELECTED-ID", "--evidence", str(evidence),
+            sys.argv = ["ecoflow-type7-session", "--device", "SELECTED-ID", "--evidence", str(evidence),
                         "--upstream", os.environ["ECOFLOW_TEST_UPSTREAM"], "--execute-discovery", "--output", str(output)]
             terminal = io.StringIO()
             try:
@@ -668,7 +668,7 @@ main()
             self.assertEqual(json.loads(output.read_text())["status"], "target_discovered")
 
     def test_sample_entry_uses_twenty_seconds_four_writes_and_summarizes_only_the_last_frame(self):
-        import type7_auth
+        from ecoflow_ble import type7_auth
         from test_sample import project
         with project() as root:
             f = self.fixture()

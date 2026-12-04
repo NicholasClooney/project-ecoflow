@@ -14,10 +14,10 @@ import time
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 
-from capture import Capture, default_path, positive_seconds
-from discovery import discover_selected, phase
-from probe import inventory
-from upstream import UPSTREAM_COMMIT, load_codecs
+from ecoflow_ble.capture import Capture, default_path, positive_seconds
+from ecoflow_ble.discovery import discover_selected, phase
+from ecoflow_ble.probe import inventory
+from ecoflow_ble.upstream import UPSTREAM_COMMIT, load_codecs
 
 SERVICE = "00000001-0000-1000-8000-00805f9b34fb"
 WRITE = "00000002-0000-1000-8000-00805f9b34fb"

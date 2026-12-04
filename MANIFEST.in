@@ -1,0 +1,8 @@
+prune tests
+prune captures
+prune local-drafts
+prune .worktrees
+prune .venv
+recursive-include docs *.md
+include uv.lock
+global-exclude __pycache__ *.py[cod]

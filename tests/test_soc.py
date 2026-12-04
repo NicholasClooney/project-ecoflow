@@ -7,8 +7,8 @@ import struct
 import unittest
 from pathlib import Path
 
-from soc import DISPLAY_ROUTE, candidate_soc
-from upstream import load_codecs
+from ecoflow_ble.soc import DISPLAY_ROUTE, candidate_soc
+from ecoflow_ble.upstream import load_codecs
 
 
 def varint(value):

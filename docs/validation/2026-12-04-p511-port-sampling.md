@@ -56,7 +56,7 @@ these summaries alone.
 to a 20-second receive window, prompts only after the same strict discovery has
 confirmed scan stop, and reports the last power frame without carrying stale
 values forward. Evidence/output stay in Git-ignored `captures/` with tightened
-permissions. See the README for installation, migration and the single command.
+permissions. See the [project README](../../README.md) for installation and the single command.
 
 100 tests pass with the fixed Python 3.13.13 / Bleak 3.1.0 / ecdsa 0.19.2 /
 pycryptodome 3.24.1 interpreter and pinned upstream. Two existing optional

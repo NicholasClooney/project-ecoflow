@@ -8,10 +8,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import Capture, positive_seconds
-from probe import collect_battery, inventory
-from protocol import BAS, BATTERY_LEVEL, TRANSPORT_HINTS, UnsupportedProtocol, identify, inspect_records
-from scan import advertisement
+from ecoflow_ble.capture import Capture, positive_seconds
+from ecoflow_ble.probe import collect_battery, inventory
+from ecoflow_ble.protocol import BAS, BATTERY_LEVEL, TRANSPORT_HINTS, UnsupportedProtocol, identify, inspect_records
+from ecoflow_ble.scan import advertisement
 
 
 def standard_battery(*, uuid=BATTERY_LEVEL, properties=None):

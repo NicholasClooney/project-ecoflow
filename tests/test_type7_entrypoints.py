@@ -1,5 +1,6 @@
-"""Exercise the documented direct script entry with an inert native boundary."""
+"""Exercise installed entries with an inert native boundary."""
 
+from importlib.metadata import distribution
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
-from type7 import NOTIFY, SERVICE, WRITE
+from ecoflow_ble.type7 import NOTIFY, SERVICE, WRITE
 from test_type7 import advertisement_record, wire
 from test_discovery import delivery
 from fixtures.scanner import scanner_boundary
@@ -19,13 +20,13 @@ from fixtures.scanner import scanner_boundary
 
 @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("ECOFLOW_TEST_UPSTREAM"),
                      "Pinned checkout and macOS native-boundary imports required")
-class DirectScriptTests(unittest.TestCase):
-    def test_direct_key_exchange_script_matches_its_main_identity_and_keeps_strict_fingerprint(self):
+class InstalledEntryTests(unittest.TestCase):
+    def test_installed_entries_keep_identity_fingerprint_and_clean_up(self):
         import bleak
         import ecdsa
 
-        for valid in [True, False]:
-            with self.subTest(valid_fingerprint=valid), tempfile.TemporaryDirectory() as directory:
+        for entry, valid in [(entry, valid) for entry in ["console", "module"] for valid in [True, False]]:
+            with self.subTest(entry=entry, valid_fingerprint=valid), tempfile.TemporaryDirectory() as directory:
                 boundary = scanner_boundary(deliveries=[delivery(valid=valid)])
                 connections, writes = [], []
                 peripheral = SimpleNamespace(value=0)
@@ -59,17 +60,28 @@ class DirectScriptTests(unittest.TestCase):
                 evidence.write_text(json.dumps(advertisement_record()) + "\n")
                 original = bleak.BleakScanner, bleak.BleakClient, sys.argv
                 bleak.BleakScanner, bleak.BleakClient = boundary.make_scanner, make_client
-                script = Path(__file__).resolve().parents[1] / "type7.py"
-                sys.argv = [str(script), "--device", "SELECTED-ID", "--evidence", str(evidence),
+                def invoke():
+                    if entry == "console":
+                        command = next(item for item in distribution("ecoflow-ble-probe").entry_points
+                                       if item.group == "console_scripts" and item.name == "ecoflow-type7")
+                        command.load()()
+                    else:
+                        # python -m starts before the canonical module has been imported.
+                        original_module = sys.modules.pop("ecoflow_ble.type7", None)
+                        try:
+                            runpy.run_module("ecoflow_ble.type7", run_name="__main__", alter_sys=True)
+                        finally:
+                            if original_module is not None:
+                                sys.modules["ecoflow_ble.type7"] = original_module
+                sys.argv = ["ecoflow-type7", "--device", "SELECTED-ID", "--evidence", str(evidence),
                     "--upstream", os.environ["ECOFLOW_TEST_UPSTREAM"], "--execute-key-exchange", "--output", str(output)]
                 try:
                     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                         if valid:
-                            namespace = runpy.run_path(str(script), run_name="__main__")
-                            self.assertEqual(namespace["Identity"].__module__, "__main__")
+                            invoke()
                         else:
                             with self.assertRaises(SystemExit) as stopped:
-                                runpy.run_path(str(script), run_name="__main__")
+                                invoke()
                             self.assertEqual(stopped.exception.code, 1)
                 finally:
                     bleak.BleakScanner, bleak.BleakClient, sys.argv = original

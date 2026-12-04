@@ -9,8 +9,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import Capture
-from type7 import NOTIFY, SERVICE, WRITE, corebluetooth_client, parse_identity, session
+from ecoflow_ble.capture import Capture
+from ecoflow_ble.type7 import NOTIFY, SERVICE, WRITE, corebluetooth_client, parse_identity, session
 from test_type7 import advertisement_record, crc16, unexpected, wire
 
 

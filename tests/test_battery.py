@@ -6,10 +6,10 @@ import os
 import unittest
 from pathlib import Path
 
-from display import candidate_battery
+from ecoflow_ble.display import candidate_battery
 from fixtures.display import numeric, varint
 from test_soc import display_frame
-from upstream import load_codecs
+from ecoflow_ble.upstream import load_codecs
 
 
 @unittest.skipUnless(os.environ.get("ECOFLOW_TEST_UPSTREAM"), "pinned checkout not supplied")

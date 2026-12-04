@@ -11,10 +11,10 @@ from contextlib import asynccontextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import Capture
-from probe import probe_session
-from protocol import BAS, BATTERY_LEVEL
-from scan import scan_session
+from ecoflow_ble.capture import Capture
+from ecoflow_ble.probe import probe_session
+from ecoflow_ble.protocol import BAS, BATTERY_LEVEL
+from ecoflow_ble.scan import scan_session
 
 
 class PrivacyTests(unittest.TestCase):

@@ -12,12 +12,12 @@ import sys
 import warnings
 from types import SimpleNamespace
 
-from capture import Capture, default_path, positive_seconds, private_sample_paths, utc_now
-from discovery import phase
-from display import BATTERY_FIELDS, PORT_FIELDS, TOTAL_FIELDS, candidate_battery, candidate_power
-from soc import candidate_soc
-from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run, run_discovery
-from upstream import UPSTREAM_COMMIT, load_session_primitives
+from ecoflow_ble.capture import Capture, default_path, positive_seconds, private_sample_paths, utc_now
+from ecoflow_ble.discovery import phase
+from ecoflow_ble.display import BATTERY_FIELDS, PORT_FIELDS, TOTAL_FIELDS, candidate_battery, candidate_power
+from ecoflow_ble.soc import candidate_soc
+from ecoflow_ble.type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run, run_discovery
+from ecoflow_ble.upstream import UPSTREAM_COMMIT, load_session_primitives
 
 
 def validate_user_id(value):

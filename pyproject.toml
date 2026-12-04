@@ -13,12 +13,19 @@ dependencies = ["bleak>=1.1,<4"]
 type7 = ["bleak==3.1.0", "ecdsa~=0.19", "pycryptodome~=3.23"]
 
 [project.scripts]
-ecoflow-scan = "scan:main"
-ecoflow-probe = "probe:main"
-ecoflow-inspect = "protocol:main"
-ecoflow-type7 = "type7:main"
-ecoflow-type7-session = "type7_auth:main"
-ecoflow-sample = "type7_auth:sample_main"
+ecoflow-scan = "ecoflow_ble.scan:main"
+ecoflow-probe = "ecoflow_ble.probe:main"
+ecoflow-inspect = "ecoflow_ble.protocol:main"
+ecoflow-type7 = "ecoflow_ble.type7:main"
+ecoflow-type7-session = "ecoflow_ble.type7_auth:main"
+ecoflow-sample = "ecoflow_ble.type7_auth:sample_main"
+ecoflow-account = "ecoflow_ble.account_tool:main"
+ecoflow-battery-sample = "ecoflow_ble.battery_sample:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ecoflow_ble*"]
+namespaces = false
 
 [tool.setuptools]
-py-modules = ["scan", "probe", "protocol", "capture", "discovery", "type7", "type7_auth", "soc", "display", "upstream"]
+include-package-data = false

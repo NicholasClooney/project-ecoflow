@@ -6,8 +6,8 @@ import sys
 import unittest
 from types import SimpleNamespace
 
-from discovery import discover_selected, phase
-from type7 import parse_identity
+from ecoflow_ble.discovery import discover_selected, phase
+from ecoflow_ble.type7 import parse_identity
 from test_type7 import advertisement_record
 from fixtures.scanner import scanner_boundary
 

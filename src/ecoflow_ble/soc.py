@@ -3,7 +3,7 @@
 import math
 import struct
 
-from display import DISPLAY_ROUTE, display_payload, wire_fields
+from ecoflow_ble.display import DISPLAY_ROUTE, display_payload, wire_fields
 
 SOC_FIELD = 262
 
