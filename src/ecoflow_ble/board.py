@@ -25,7 +25,7 @@ class CleanupError(RuntimeError):
 
 
 @contextmanager
-def interruptible_identity():
+def interruptible_identity(*, cancelled=lambda: False):
     """Interrupt getpass before it can return a value to storage or connection.
 
     asyncio.Runner's first SIGINT merely schedules task cancellation, which
@@ -37,7 +37,7 @@ def interruptible_identity():
     previous = signal.signal(signal.SIGINT, cancel)
     try:
         task = asyncio.current_task()
-        if task is not None and task.cancelling():
+        if cancelled() or (task is not None and task.cancelling()):
             raise IdentityCancelled()
         yield
     finally:
@@ -266,10 +266,15 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
             return
         reject_wire_debug_logging()
         user_id = None
+        runner_task = None
         def prepare():
             nonlocal user_id
             terminal.restore()
-            with interruptible_identity():
+            # Runner cancels the CLI root, while present collects in a child.
+            # Inspect both after installing the handler, before any Keychain or
+            # prompt access. A pending root cancellation must not start identity
+            # preparation even if the child has not received cancellation yet.
+            with interruptible_identity(cancelled=lambda: runner_task is not None and runner_task.cancelling()):
                 if args.temporary_id:
                     user_id = acquire_identity(read=None, write=None, prompt=prompt, temporary=True)
                 else:
@@ -285,8 +290,12 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                 driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
 
         with Capture(path) if args.output else nullcontext() as capture:
-            asyncio.run(run_board(operation, state=state, terminal=terminal,
-                                  recording=capture is not None, record=capture.emit if capture else None))
+            async def execute():
+                nonlocal runner_task
+                runner_task = asyncio.current_task()
+                return await run_board(operation, state=state, terminal=terminal,
+                                       recording=capture is not None, record=capture.emit if capture else None)
+            asyncio.run(execute())
     except (KeyboardInterrupt, IdentityCancelled):
         print("Board stopped by user.", file=sys.stderr)
         raise SystemExit(130)
