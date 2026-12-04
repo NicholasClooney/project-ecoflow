@@ -79,15 +79,33 @@ class NativeAdapterFlows(unittest.TestCase):
             with self.subTest(status=status), self.assertRaises(KeychainError):
                 self.boundary(read_status=status)[0].read()
 
-    def test_existing_item_updates_without_delete_and_clear_handles_missing(self):
-        adapter, requests = self.boundary(add_status=-25299)
-        adapter.write("123456789")
-        self.assertEqual([item[0] for item in requests], ["add", "update"])
+    def test_explicit_replace_updates_without_delete_and_clear_handles_missing(self):
+        adapter, requests = self.boundary()
+        adapter.replace("123456789")
+        self.assertEqual([item[0] for item in requests], ["update"])
         self.assertEqual(requests[-1][2], {"kSecValueData": b"123456789"})
         self.assertEqual(requests[-1][1], adapter.query())
         adapter.clear()
         self.assertEqual(requests[-1], ("delete", adapter.query()))
         self.boundary(delete_status=-25300)[0].clear()
+
+    def test_concurrent_first_save_preserves_the_winner_without_update_or_delete(self):
+        adapter, requests = self.boundary(add_status=-25299)
+        memory = {}
+        def prompt():
+            memory["value"] = "456"  # Another process saved while getpass waited.
+            return "123"
+        with self.assertRaisesRegex(KeychainError, "existing value kept"):
+            acquire_identity(read=lambda: memory.get("value"), write=adapter.write, prompt=prompt)
+        self.assertEqual(memory, {"value": "456"})
+        self.assertEqual([item[0] for item in requests], ["add"])
+        self.assertEqual(acquire_identity(read=lambda: memory["value"], write=unexpected, prompt=unexpected), "456")
+
+    def test_replacement_of_absent_item_still_preserves_a_concurrent_create(self):
+        adapter, requests = self.boundary(update_status=-25300, add_status=-25299)
+        with self.assertRaisesRegex(KeychainError, "existing value kept"):
+            adapter.replace("123")
+        self.assertEqual([item[0] for item in requests], ["update", "add"])
 
     def test_write_denial_never_updates_or_deletes_existing_data(self):
         adapter, requests = self.boundary(add_status=-25293)

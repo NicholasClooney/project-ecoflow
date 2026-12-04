@@ -6,13 +6,42 @@ import getpass
 import json
 import os
 import shutil
+import signal
 import sys
 import textwrap
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 from ecoflow_ble.capture import Capture, positive_seconds, private_sample_paths
+
+
+class IdentityCancelled(Exception):
+    """Cancellation during synchronous identity preparation, without secret data."""
+
+
+class CleanupError(RuntimeError):
+    """Native teardown could not confirm that radio resources were released."""
+
+
+@contextmanager
+def interruptible_identity():
+    """Interrupt getpass before it can return a value to storage or connection.
+
+    asyncio.Runner's first SIGINT merely schedules task cancellation, which
+    cannot run while getpass blocks the loop. Raise an ordinary exception here
+    so getpass restores echo and the session unwinds through its normal cleanup.
+    """
+    def cancel(signum, frame):
+        raise IdentityCancelled()
+    previous = signal.signal(signal.SIGINT, cancel)
+    try:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise IdentityCancelled()
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def selected_identity(path, device=None):
@@ -84,8 +113,13 @@ def candidate_event(event, data):
 
 async def collect_board(operation, *, state, now=time.monotonic, record=None):
     """Collect one authenticated session independently of any UI, on this loop."""
+    cleanup_unconfirmed = False
 
     def emit(event, **data):
+        nonlocal cleanup_unconfirmed
+        if event in {"connection_cleanup", "scan_cleanup"} and data.get("status") == "unconfirmed":
+            cleanup_unconfirmed = True
+            state.set_connection("disconnected")
         if event == "protocol_stage" and data.get("status") == "owned_account_authenticated":
             state.set_connection("connected")
         elif event == "phase" and data.get("status") in {"failed", "cancelled"}:
@@ -102,6 +136,8 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
         return await operation(emit)
     finally:
         state.set_connection("disconnected")
+        if cleanup_unconfirmed:
+            raise CleanupError("Connection cleanup was not confirmed; check Bluetooth before retrying.") from None
 
 
 async def present(operation, *, state, render, terminal, now=time.monotonic,
@@ -123,15 +159,25 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
         for task in done:
             task.result()
     finally:
-        for task in (session, display):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(session, display, return_exceptions=True)
-        state.set_connection("disconnected")
-        try:
-            draw()
-        finally:
-            terminal.restore()
+        from ecoflow_ble.type7 import finish_cleanup
+        async def settle():
+            for task in (session, display):
+                if not task.done():
+                    task.cancel()
+            results = await asyncio.gather(session, display, return_exceptions=True)
+            state.set_connection("disconnected")
+            failure = next((result for result in results
+                            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)), None)
+            try:
+                try:
+                    draw()
+                finally:
+                    terminal.restore()
+            finally:
+                # Cleanup failure takes precedence over Ctrl-C or final redraw.
+                if failure is not None:
+                    raise failure
+        await finish_cleanup(settle)
 
 
 async def run_board(operation, *, state, terminal=None, recording=False, record=None):
@@ -209,7 +255,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                 store.clear()
                 print("Board Keychain identity cleared (or already absent).", file=output)
             else:
-                acquire_identity(read=store.read, write=store.write, prompt=prompt, replace=True)
+                acquire_identity(read=store.read, write=store.replace, prompt=prompt, replace=True)
                 print("Board Keychain identity updated.", file=output)
             return
         evidence, path = private_sample_paths(args.evidence, args.output)
@@ -223,11 +269,12 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         def prepare():
             nonlocal user_id
             terminal.restore()
-            if args.temporary_id:
-                user_id = acquire_identity(read=None, write=None, prompt=prompt, temporary=True)
-            else:
-                store = make_keychain()
-                user_id = acquire_identity(read=store.read, write=store.write, prompt=prompt)
+            with interruptible_identity():
+                if args.temporary_id:
+                    user_id = acquire_identity(read=None, write=None, prompt=prompt, temporary=True)
+                else:
+                    store = make_keychain()
+                    user_id = acquire_identity(read=store.read, write=store.write, prompt=prompt)
 
         async def driver(**kwargs):
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
@@ -240,9 +287,12 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         with Capture(path) if args.output else nullcontext() as capture:
             asyncio.run(run_board(operation, state=state, terminal=terminal,
                                   recording=capture is not None, record=capture.emit if capture else None))
-    except KeyboardInterrupt:
-        print("Board stopped; connection cleanup completed or was reported as failed.", file=sys.stderr)
+    except (KeyboardInterrupt, IdentityCancelled):
+        print("Board stopped by user.", file=sys.stderr)
         raise SystemExit(130)
+    except CleanupError:
+        print("Connection cleanup was not confirmed; check Bluetooth before retrying.", file=sys.stderr)
+        raise SystemExit(1)
     except KeychainError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)

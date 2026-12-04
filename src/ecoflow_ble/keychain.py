@@ -129,13 +129,24 @@ class MacKeychain:
                 self.cf.CFRelease(result)
 
     def write(self, value):
+        """Create only: a concurrent first run must never overwrite an item."""
         from ecoflow_ble.type7_auth import validate_user_id
         data = validate_user_id(value).encode("ascii")
         with self.dictionary(dict(self.query(), kSecValueData=data)) as attributes:
             status = self.sec.SecItemAdd(attributes, None)
-        if status == -25299:  # Update explicitly, never delete/recreate an existing item.
-            with self.dictionary(self.query()) as query, self.dictionary(dict(kSecValueData=data)) as update:
-                status = self.sec.SecItemUpdate(query, update)
+        if status == -25299:
+            raise KeychainError("Identity was saved by another process; existing value kept. Retry to reuse it.")
+        check_status(status)
+
+    def replace(self, value):
+        """Only the explicit replacement action may update an existing item."""
+        from ecoflow_ble.type7_auth import validate_user_id
+        data = validate_user_id(value).encode("ascii")
+        with self.dictionary(self.query()) as query, self.dictionary(dict(kSecValueData=data)) as update:
+            status = self.sec.SecItemUpdate(query, update)
+        if status == -25300:
+            self.write(value)  # Still preserve a concurrent creation on this path.
+            return
         check_status(status)
 
     def clear(self):

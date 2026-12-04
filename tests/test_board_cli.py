@@ -10,7 +10,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 
-from ecoflow_ble.board import Terminal, collect_board, main, present, run_board
+from ecoflow_ble.board import CleanupError, Terminal, collect_board, main, present, run_board
 from ecoflow_ble.board_view import BoardState, render_board
 from test_type7 import advertisement_record
 
@@ -46,7 +46,7 @@ class BoardCLIFlows(unittest.TestCase):
 
     def test_clear_and_replace_exit_without_evidence_or_bluetooth(self):
         memory = {"value": "123"}
-        store = SimpleNamespace(read=unexpected, write=lambda value: memory.update(value=value),
+        store = SimpleNamespace(read=unexpected, write=unexpected, replace=lambda value: memory.update(value=value),
                                 clear=lambda: memory.clear())
         output = io.StringIO()
         main(["--replace-id"], make_keychain=lambda: store, prompt=lambda: "456",
@@ -89,6 +89,45 @@ class BoardCLIFlows(unittest.TestCase):
 
 
 class BoardPresentationFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_cancellation_reports_unconfirmed_cleanup_for_tui_and_headless(self):
+        for tui in [False, True]:
+            for raises in [False, True]:
+                with self.subTest(tui=tui, raises=raises):
+                    started = asyncio.Event()
+                    output = io.StringIO()
+                    output.isatty = lambda: True
+                    async def operation(emit):
+                        try:
+                            started.set()
+                            await asyncio.Event().wait()
+                        finally:
+                            emit("connection_cleanup", status="unconfirmed", private="secret")
+                            if raises:
+                                raise TimeoutError("private connection details")
+                    terminal = Terminal(output, environment={}) if tui else None
+                    task = asyncio.create_task(run_board(operation, state=BoardState(), terminal=terminal))
+                    await started.wait()
+                    task.cancel()
+                    with self.assertRaisesRegex(CleanupError, "cleanup was not confirmed") as failure:
+                        await task
+                    self.assertNotIn("private", str(failure.exception))
+                    if tui:
+                        self.assertTrue(output.getvalue().endswith("\033[0m\033[?25h\n"))
+
+    async def test_tui_does_not_discard_cleanup_exception_without_a_status_event(self):
+        started = asyncio.Event()
+        async def operation(emit):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                raise TimeoutError("private")
+        task = asyncio.create_task(run_board(operation, state=BoardState(), terminal=Terminal(io.StringIO(), environment={})))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(TimeoutError):
+            await task
+
     async def test_collector_without_terminal_tracks_auth_and_failure_before_cleanup_and_filters_recording(self):
         state, records = BoardState(), []
         async def operation(emit):
