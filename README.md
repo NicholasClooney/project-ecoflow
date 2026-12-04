@@ -82,6 +82,8 @@ authorization is verified on your first use. `--output captures/NEW.jsonl`
 optionally records private allowlisted candidates; IDs and keys are excluded.
 `NO_COLOR=1` disables color; redirected output is plain text.
 Interactive demo accepts the same exit keys; add `--once` for a single frame.
+Press `r` after authentication to start/stop a new private recording. See the
+[board guide](docs/board.md) for file names, format and Live-dot timing.
 
 The other installed commands are `ecoflow-type7` (public-key diagnostic),
 `ecoflow-type7-session` (encrypted diagnostic), and `ecoflow-account` (local

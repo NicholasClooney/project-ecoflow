@@ -17,3 +17,15 @@ distinctions in both the text board and shared snapshot.
 The automated board, cancellation and Keychain tests use synthetic capabilities
 only. They do not access the user's Keychain or Bluetooth. Native Keychain
 authorization and persistence have not been independently verified end to end.
+
+The complete offline suite passes 173 tests, including continuous receive,
+diagnostic defaults, cancellation before/during hidden input, cleanup failures,
+Keychain creation races, keyboard exits and private recording lifecycles.
+Synthetic PTYs check terminal restoration and arrow-key handling. Separate
+isolated tmux sessions verify a real hidden prompt followed by exactly one
+board, then resizing from 80 to 32 to 100 columns, in both color and `NO_COLOR`
+mode. The original shell text remains visible; no identity is echoed. These
+checks use synthetic BLE/Keychain boundaries and do not touch user sessions.
+
+The installed wheel and a separate uv project environment also exercise the
+registered `ecoflow-board --help` and narrow offline `--demo` entry points.

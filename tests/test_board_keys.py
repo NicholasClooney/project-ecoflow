@@ -9,8 +9,10 @@ import signal
 import subprocess
 import sys
 import termios
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from ecoflow_ble.board import Terminal
 from ecoflow_ble.board_keys import ExitKeys
@@ -53,7 +55,7 @@ with tempfile.TemporaryDirectory() as directory:
 
 
 class PTY:
-    def __init__(self, arguments, *, no_color=False):
+    def __init__(self, arguments, *, no_color=False, cwd=None):
         self.master, self.slave = pty.openpty()
         termios.tcsetwinsize(self.slave, (40, 80))
         self.original = termios.tcgetattr(self.slave)
@@ -62,7 +64,7 @@ class PTY:
         if no_color:
             environment["NO_COLOR"] = "1"
         self.process = subprocess.Popen([sys.executable, *arguments], stdin=self.slave,
-            stdout=self.slave, stderr=self.slave, start_new_session=True, env=environment)
+            stdout=self.slave, stderr=self.slave, start_new_session=True, env=environment, cwd=cwd)
         self.output = bytearray()
 
     def pump(self, duration=0.01):
@@ -138,7 +140,7 @@ class KeySequences(unittest.TestCase):
                 self.assertIn('DEMO', output)
                 self.assertIn('\033[?25h', output)
 
-    def test_arrow_sequences_do_not_exit_and_no_color_emits_no_ansi(self):
+    def test_arrow_sequences_do_not_exit_and_no_color_emits_no_sgr(self):
         with PTY(['-m', 'ecoflow_ble.board', '--demo'], no_color=True) as terminal:
             terminal.ready()
             for sequence in [b'\x1b[A', b'\x1bOB', b'\x1b[1;5C']:
@@ -150,7 +152,36 @@ class KeySequences(unittest.TestCase):
             os.write(terminal.master, b'q')
             code, output = terminal.finish()
             self.assertEqual(code, 0, output)
-            self.assertNotIn('\033', output)
+            self.assertNotRegex(output, r'\033\[[0-9;]*m')
+
+    def test_r_toggles_new_private_files_and_never_reopens_initial_output(self):
+        for initial in [False, True]:
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = ['-m', 'ecoflow_ble.board', '--demo']
+                if initial:
+                    args += ['--output', 'captures/initial.jsonl']
+                with PTY(args, cwd=directory, no_color=True) as terminal:
+                    terminal.ready()
+                    if not initial:
+                        os.write(terminal.master, b'r')
+                    terminal.until(lambda: bool(list(root.glob('captures/*.jsonl'))))
+                    first = next(root.glob('captures/*.jsonl'))
+                    terminal.until(lambda: first.stat().st_size > 0)
+                    os.write(terminal.master, b'r')
+                    # Synchronize stop through the stable plain REC status.
+                    for _ in range(6):
+                        terminal.pump(0.05)
+                    saved = first.read_bytes()
+                    os.write(terminal.master, b'r')
+                    terminal.until(lambda: len(list(root.glob('captures/*.jsonl'))) == 2)
+                    self.assertEqual(first.read_bytes(), saved)
+                    other = next(path for path in root.glob('captures/*.jsonl') if path != first)
+                    self.assertTrue(other.name.startswith('board-'))
+                    os.write(terminal.master, b'q')
+                    code, output = terminal.finish()
+                    self.assertEqual(code, 0, output)
+                    self.assertNotRegex(output, r'\033\[[0-9;]*m')
 
     def test_one_shot_demo_never_changes_input_mode(self):
         with PTY(['-m', 'ecoflow_ble.board', '--demo', '--once']) as terminal:

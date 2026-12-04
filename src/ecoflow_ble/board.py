@@ -11,10 +11,10 @@ import signal
 import sys
 import textwrap
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 
-from ecoflow_ble.capture import Capture, positive_seconds, private_sample_paths
+from ecoflow_ble.capture import positive_seconds, private_sample_paths
 
 
 class IdentityCancelled(Exception):
@@ -76,6 +76,7 @@ class Terminal:
         self.previous = []
         self.rows = 0
         self.columns = None
+        self.on_record = None
 
     def output_columns(self):
         try:
@@ -107,7 +108,7 @@ class Terminal:
             self.output.write(f"\033[{physical}A\r" + "\033[2K\n" * physical + f"\033[{physical}A\r")
             self.previous = []
             self.active = False
-        if not self.color:
+        if not self.tty:
             self.output.write("\n".join(lines) + "\n")
         elif not self.active:
             self.active = True
@@ -132,8 +133,8 @@ class Terminal:
                     if column:
                         self.output.write(f"\033[{column}C")
                     char, style = after
-                    self.output.write((f"\033[{style}m" if style else "\033[0m") + char)
-                    self.output.write(f"\033[0m\r\033[{distance}B")
+                    self.output.write(((f"\033[{style}m" if style else "\033[0m") if self.color else "") + char)
+                    self.output.write(("\033[0m" if self.color else "") + f"\r\033[{distance}B")
         self.previous = lines
         self.columns = columns
         self.output.flush()
@@ -150,7 +151,7 @@ class Terminal:
 
     def restore(self):
         if self.active:
-            self.output.write("\033[0m\033[?25h\n")
+            self.output.write(("\033[0m" if self.color else "") + "\033[?25h\n")
             self.output.flush()
             self.active = False
             self.previous = []
@@ -208,7 +209,7 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
 
 
 async def present(operation, *, state, render, terminal, now=time.monotonic,
-                  sleep=asyncio.sleep, recording=False, record=None):
+                  sleep=asyncio.sleep, recording=None, record=None):
     """Cancel the refresh loop as soon as the session ends; settle all cleanup."""
     recording_active = recording
     def record_candidate(event, **data):
@@ -237,7 +238,7 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
         while state.connection != "connected":
             await sleep(0.05)
         from ecoflow_ble.board_keys import wait_for_exit
-        await wait_for_exit(terminal.input)
+        await wait_for_exit(terminal.input, on_record=terminal.on_record)
 
     session = asyncio.create_task(collect_board(operation, state=state, now=now,
                                                record=record_candidate if record is not None else None))
@@ -272,7 +273,7 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
         await finish_cleanup(settle)
 
 
-async def run_board(operation, *, state, terminal=None, recording=False, record=None):
+async def run_board(operation, *, state, terminal=None, recording=None, record=None):
     """Composition seam for an optional UI; never create a second event loop."""
     if terminal is None:
         return await collect_board(operation, state=state, record=record)
@@ -281,22 +282,27 @@ async def run_board(operation, *, state, terminal=None, recording=False, record=
                          recording=recording, record=record)
 
 
-def demo(state, *, now):
+def demo(state, *, now, emit=None):
     state.set_connection("connected")
+    def observe(event, data):
+        if emit is None:
+            state.observe(event, data, received_at=now)
+        else:
+            emit(event, **data)
     common = dict(authenticated=True, status="candidate", verified=False, app_verified=False,
                   frame_sequence=1, frame_timestamp_utc="DEMO", evidence_model="P521")
-    state.observe("soc_candidate", dict(common, value=79.4), received_at=now)
-    state.observe("power_candidate", dict(common, readings=[
+    observe("soc_candidate", dict(common, value=79.4))
+    observe("power_candidate", dict(common, readings=[
         dict(field="pow_in_sum_w", value=0.0, unit="W"),
         dict(field="pow_out_sum_w", value=24.5, unit="W"),
         dict(port="C1", field="usb_pow", value=-24.5, unit="W"),
         dict(port="C1", field="usb_vol", value=20.0, unit="V"),
         dict(port="C1", field="usb_amp", value=1.225, unit="A"),
-    ]), received_at=now)
-    state.observe("battery_candidate", dict(common, readings=[
+    ]))
+    observe("battery_candidate", dict(common, readings=[
         dict(field="pow_get_bms", value=-26.0, value_type="float32"),
         dict(field="cms_chg_dsg_state", value=1, value_type="uint32"),
-    ]), received_at=now)
+    ]))
 
 
 def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
@@ -312,8 +318,10 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     parser.add_argument("--evidence", default="captures/selected-scan.jsonl")
     parser.add_argument("--upstream", default="captures/ha-ef-ble")
     parser.add_argument("--timeout", type=positive_seconds, default=30, help="Independent handshake/stage budget, at most 30s")
+    parser.add_argument("--live-step-seconds", type=positive_seconds, default=2,
+                        help="Seconds per Live-dot brightness step (default: 2); does not change refresh or REC")
     parser.add_argument("--width", type=int, help="Override terminal width, including narrow offline demos")
-    parser.add_argument("--output", help="Optional new private captures/*.jsonl candidate log")
+    parser.add_argument("--output", help="First automatic recording destination only; r restarts in a new UTC-named file")
     parser.add_argument("--once", action="store_true", help="With --demo, print one frame even on an interactive TTY")
     args = parser.parse_args(argv)
     if args.timeout > 30 or (args.width is not None and args.width < 1):
@@ -325,20 +333,32 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     from ecoflow_ble.board_view import BoardState, render_board
     terminal = Terminal(output, environment=environment, width=args.width)
     state = BoardState()
+    state.live_step_seconds = args.live_step_seconds
+    from ecoflow_ble.board_recording import BoardRecorder, RecordingError
     if args.demo:
         if terminal.interactive and not args.once:
             async def simulate(emit):
-                emit("protocol_stage", status="owned_account_authenticated")
-                while True:
-                    demo(state, now=time.monotonic())
-                    await asyncio.sleep(1)
+                try:
+                    emit("protocol_stage", status="owned_account_authenticated")
+                    while True:
+                        demo(state, now=time.monotonic(), emit=emit)
+                        await asyncio.sleep(1)
+                finally:
+                    recorder.close()
             def render_demo(*arguments, **options):
                 banner = textwrap.fill("DEMO — synthetic, unverified data", width=options["width"])
                 return banner + "\n" + render_board(*arguments, **options)
             try:
-                asyncio.run(present(simulate, state=state, render=render_demo, terminal=terminal))
+                with BoardRecorder(state) as recorder:
+                    terminal.on_record = recorder.toggle
+                    if args.output:
+                        recorder.start(args.output)
+                    asyncio.run(present(simulate, state=state, render=render_demo, terminal=terminal, record=recorder.emit))
             except KeyboardInterrupt:
                 raise SystemExit(130)
+            except RecordingError as exc:
+                print(str(exc), file=sys.stderr)
+                raise SystemExit(1)
             finally:
                 terminal.restore()
             return
@@ -396,15 +416,21 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                                            listen_seconds=None, phase_seconds=args.timeout, **kwargs)
 
         async def operation(emit):
-            await (run_session or run)(args, expected, codecs, SimpleNamespace(emit=emit),
-                driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
+            try:
+                await (run_session or run)(args, expected, codecs, SimpleNamespace(emit=emit),
+                    driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
+            finally:
+                recorder.close()
 
-        with Capture(path) if args.output else nullcontext() as capture:
+        with BoardRecorder(state) as recorder:
+            terminal.on_record = recorder.toggle
+            if args.output:
+                recorder.start(path)
             async def execute():
                 nonlocal runner_task
                 runner_task = asyncio.current_task()
                 return await run_board(operation, state=state, terminal=terminal,
-                                       recording=capture is not None, record=capture.emit if capture else None)
+                                       record=recorder.emit)
             asyncio.run(execute())
     except (KeyboardInterrupt, IdentityCancelled):
         print("Board stopped by user.", file=sys.stderr)
@@ -413,6 +439,9 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         print("Connection cleanup was not confirmed; check Bluetooth before retrying.", file=sys.stderr)
         raise SystemExit(1)
     except KeychainError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)
+    except RecordingError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)
     except ConnectionError:

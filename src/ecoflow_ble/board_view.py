@@ -16,7 +16,7 @@ _PORTS = ("C1", "C2", "C3", "C4")
 _TOTALS = ("pow_in_sum_w", "pow_out_sum_w")
 _PORT_FIELDS = ("usb_pow", "usb_vol", "usb_amp")
 _BATTERY_FIELDS = ("cms_chg_dsg_state", "cms_max_chg_soc")
-_COLORS = {"in": "36", "out": "38;5;214", "good": "32", "dim": "2"}
+_COLORS = {"in": "36", "out": "38;5;214", "good": "32", "dim": "2", "title": "1"}
 _COLORS["gray"] = "38;5;244"
 for _level, _brightness in enumerate((100, 145, 190, 235)):
     _COLORS[f"live_{_level}"] = f"38;2;45;{_brightness};75"
@@ -48,6 +48,9 @@ class BoardState:
 
     def __init__(self):
         self.connection = "disconnected"
+        self.recording = False
+        self.recording_error = False
+        self.live_step_seconds = 2.0
         self.last_sample_at = None
         self._samples = {}
         self._generation = 0
@@ -98,7 +101,7 @@ class BoardState:
                 if self.last_sample_at is None or received_at > self.last_sample_at:
                     self.last_sample_at = received_at
 
-    def snapshot(self, *, now: float, recording: bool = False) -> dict:
+    def snapshot(self, *, now: float, recording: bool | None = None) -> dict:
         """Return independent JSON containers with only visible telemetry fields.
 
         Recompute freshness on every read, including when no new events arrive.
@@ -125,7 +128,7 @@ class BoardState:
             "freshness": freshness,
             "sample_age_seconds": (None if self.last_sample_at is None
                                    else float(max(0, now - self.last_sample_at))),
-            "recording": bool(recording),
+            "recording": self.recording if recording is None else bool(recording),
             "battery": {
                 "soc_percent": self._value("cms_batt_soc", now),
                 "state_code": self._value("cms_chg_dsg_state", now),
@@ -193,7 +196,7 @@ def _fit(spans, width, color):
 
 
 def render_board(state: BoardState, *, now: float, width: int, color: bool,
-                 recording: bool = False) -> str:
+                 recording: bool | None = None) -> str:
     """Return a frame without cursor movement, terminal I/O or a trailing newline.
 
     At 74+ columns include per-port V/A; at 44+ pair C1/C2 and C3/C4.
@@ -209,7 +212,7 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
     if status_text is None:
         status_text = "—" if status is None else f"Unknown ({status})"
     status_style = "good" if status == 2 else "out" if status == 1 else "dim"
-    rows = [[("EcoFlow RAPID Pro", "")], _join([
+    rows = [[("EcoFlow RAPID Pro", "title")], [("─" * min(width, 24), "dim")], _join([
         [(f"Battery {_number(soc)}%", "" if soc is not None else "dim")],
         [(status_text, status_style)],
         [(f"Limit {limit if limit is not None else '—'}%", "" if limit is not None else "dim")],
@@ -239,7 +242,9 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
     age_seconds = snapshot["sample_age_seconds"]
     pulse = int((1 - math.cos(math.pi * (now % 2))) * 1.5 + 0.5)
     if freshness == "live":
-        indicator = [("●", f"live_{int(now) % 2}"), (" Live", "good")]
+        step = state.live_step_seconds
+        level = int(now % (2 * step) >= step)
+        indicator = [("●", f"live_{level}"), (" Live", "good")]
     elif connection == "disconnected":
         indicator = [("Disconnected", "dim")]
     elif freshness == "stale":
@@ -248,6 +253,8 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         indicator = [("Waiting", "dim")]
     recorder = ([("●", f"rec_{pulse}"), (" REC on", "")] if snapshot["recording"]
                 else [("●", "gray"), (" REC off", "dim")])
+    if state.recording_error:
+        recorder.append((" (recording failed; r retry)", "dim"))
     rows.append(_join([
         indicator,
         recorder,

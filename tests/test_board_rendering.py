@@ -24,18 +24,28 @@ def frame(state, now=10, *, color=True, recording=False, width=80):
 
 
 class StatusRendering(unittest.TestCase):
-    def test_live_changes_only_green_dot_once_per_second_with_a_two_second_period(self):
+    def test_live_changes_only_green_dot_every_two_seconds_with_a_four_second_period(self):
         state = live_state()
-        frames = [frame(state, instant) for instant in [10, 10.5, 11, 11.5, 12]]
+        frames = [frame(state, instant) for instant in [10, 11.5, 12, 13.5, 14]]
         self.assertEqual(frames[0], frames[1])
         self.assertEqual(frames[2], frames[3])
         self.assertEqual(frames[0], frames[4])
         self.assertNotEqual(frames[0], frames[2])
         self.assertEqual(len({DOT.sub('●', item) for item in frames}), 1)
-        self.assertIn('38;2;45;100;75m●', frames[0])
-        self.assertIn('38;2;45;145;75m●', frames[2])
+        self.assertIn('38;2;45;145;75m●', frames[0])
+        self.assertIn('38;2;45;100;75m●', frames[2])
         self.assertNotIn('sample', frames[0])
         self.assertEqual(state.snapshot(now=11)['sample_age_seconds'], 1.0)
+
+    def test_custom_live_step_changes_only_live_and_not_rec_timing(self):
+        state = live_state()
+        standard = frame(state, recording=True)
+        state.live_step_seconds = 0.5
+        custom = frame(state, recording=True)
+        self.assertEqual(DOT.sub('●', standard), DOT.sub('●', custom))
+        red = r'\033\[38;2;\d+;50;50m●'
+        self.assertEqual(re.findall(red, standard), re.findall(red, custom))
+        self.assertNotEqual(frame(state), frame(state, 10.5))
 
     def test_rec_red_dot_is_independent_of_live_and_off_is_static_gray(self):
         state = live_state()
@@ -83,14 +93,14 @@ class StatusRendering(unittest.TestCase):
         start = len(output.getvalue())
         terminal.draw(frame(state, 10.5))
         self.assertEqual(len(output.getvalue()), start)
-        terminal.draw(frame(state, 11))
+        terminal.draw(frame(state, 12))
         delta = output.getvalue()[start:]
         self.assertEqual(ANSI.sub('', delta).replace('\r', ''), '●')
         self.assertNotIn('Live', delta)
         self.assertNotIn('\033[2J', output.getvalue())
         terminal.restore()
 
-    def test_no_color_tty_and_redirected_output_have_no_ansi_or_duplicate_fresh_frames(self):
+    def test_no_color_tty_has_only_positioning_and_redirected_output_has_no_ansi(self):
         for tty in [False, True]:
             output = io.StringIO()
             output.isatty = lambda: tty
@@ -99,9 +109,21 @@ class StatusRendering(unittest.TestCase):
             terminal.draw(frame(state, color=terminal.color))
             first = output.getvalue()
             terminal.draw(frame(state, 11, color=terminal.color))
-            terminal.restore()
             self.assertEqual(output.getvalue(), first)
-            self.assertNotIn('\033', output.getvalue())
+            terminal.restore()
+            self.assertNotRegex(output.getvalue(), r'\033\[[0-9;]*m')
+            if not tty:
+                self.assertEqual(output.getvalue(), first)
+                self.assertNotIn('\033', output.getvalue())
+
+    def test_bold_title_and_independent_thin_rule_fit_even_narrow_frames(self):
+        for width in [1, 12, 80]:
+            colored = frame(live_state(), width=width)
+            plain = frame(live_state(), width=width, color=False)
+            self.assertIn('─' * min(width, 24), plain)
+            self.assertLess(plain.index('─'), plain.index('B'))
+            self.assertIn('\033[1m', colored)
+            self.assertTrue(all(len(line) <= width for line in plain.splitlines()))
 
 
 class RecordingFailure(unittest.IsolatedAsyncioTestCase):

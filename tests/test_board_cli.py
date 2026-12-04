@@ -20,6 +20,16 @@ def unexpected(*args, **kwargs):
 
 
 class BoardCLIFlows(unittest.TestCase):
+    def test_live_step_accepts_only_positive_finite_seconds(self):
+        for value in ['0', '-1', 'nan', 'inf']:
+            with self.subTest(value=value), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main(['--demo', '--live-step-seconds', value], make_keychain=unexpected, load_primitives=unexpected)
+            self.assertEqual(error.exception.code, 2)
+        for value in ['0.25', '5e-324', '1e308']:
+            output = io.StringIO()
+            main(['--demo', '--live-step-seconds', value], output=output, make_keychain=unexpected)
+            self.assertIn('Live', output.getvalue())
+
     def test_demo_help_and_check_do_not_access_keychain_or_prompt(self):
         output = io.StringIO()
         main(["--demo", "--width", "32"], make_keychain=unexpected, prompt=unexpected,
