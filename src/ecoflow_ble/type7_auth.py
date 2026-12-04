@@ -9,6 +9,7 @@ import asyncio
 import getpass
 import hashlib
 import sys
+import time
 import warnings
 from types import SimpleNamespace
 
@@ -67,7 +68,8 @@ def strict_packet(raw, codecs):
 
 async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=None,
                             listen_seconds=5, generate=None, now=utc_now,
-                            phase_seconds=20, phase_timeout=asyncio.timeout, telemetry_diagnostics=False):
+                            phase_seconds=20, phase_timeout=asyncio.timeout, telemetry_diagnostics=False,
+                            monotonic=time.monotonic):
     """Three fixed writes without identity, four with explicit owned identity.
 
     Authentication succeeds ONLY on the matching 35:86 response with payload 00.
@@ -118,7 +120,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                     return payload
                 emit("unknown_frame", stage="handshake", plaintext_saved=False)
 
-    def record_candidates(raw):
+    def record_candidates(raw, received_at):
         nonlocal soc_candidates, power_candidates, frame_sequence
         if not authenticated:
             return
@@ -132,6 +134,8 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
         frame = dict(frame_timestamp_utc=now(), frame_sequence=frame_sequence,
                      device_sequence=int.from_bytes(raw[6:10], "little"))
         frame_sequence += 1
+        if telemetry_diagnostics:
+            frame["frame_received_at"] = received_at
         if value is not None:
             emit("soc_candidate", field="cms_batt_soc", value=value, unit="percent",
                  status="candidate", verified=False, app_verified=False, authenticated=True,
@@ -151,15 +155,15 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                  evidence_schema="dev_apl_comm.DisplayPropertyUpload", p511_mapping="unverified",
                  interpretation="raw; units, signs and state enums unverified", **frame)
 
-    def record_diagnostic(raw):
+    def record_diagnostic(raw, received_at):
         if authenticated and telemetry_diagnostics:
             observation = diagnostic_observation(raw, codecs)
             if observation is not None:
-                emit("board_diagnostic", observation=observation)
+                emit("board_diagnostic", observation=observation, frame_received_at=received_at)
 
-    def observe(raw, packet):
-        record_candidates(raw)
-        record_diagnostic(raw)
+    def observe(raw, packet, received_at):
+        record_candidates(raw, received_at)
+        record_diagnostic(raw, received_at)
         if packet is None:
             # Could be an unrecognized authentication layout. Do not persist it.
             emit("unknown_frame", stage="decrypted", bytes=len(raw), plaintext_saved=False)
@@ -179,24 +183,30 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
 
     async def packets(frames):
         result = []
-        for ciphertext in frames.feed(await receive()):
+        chunk = await receive()
+        received_at = getattr(chunk, "received_at", None)
+        if received_at is None:
+            received_at = monotonic()
+        # Every frame completed by this notification keeps its arrival time,
+        # even if decrypting or recording an earlier frame delays this loop.
+        for ciphertext in frames.feed(chunk):
             if not ciphertext or len(ciphertext) % 16:
                 emit("unknown_frame", stage="encrypted", plaintext_saved=False)
                 continue
             raw = await encryption.decrypt(ciphertext)
             packet = strict_packet(raw, codecs)
-            observe(raw, packet)
+            observe(raw, packet, received_at)
             if packet is not None:
                 if authenticated and is_reply(packet, 0x86) and packet.payload != b"\x00":
                     raise PermissionError("Authentication was rejected during receive-only capture")
-            result.append((raw, packet))
+            result.append((raw, packet, received_at))
         return result
 
     async def command_reply(command, frames):
         while True:
             found = []
             batch = await packets(frames)
-            for index, (_, packet) in enumerate(batch):
+            for index, (_, packet, _) in enumerate(batch):
                 if packet is not None and is_reply(packet, command):
                     found.append((index, packet.payload))
             if found:
@@ -204,7 +214,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                     raise ValueError("Conflicting authentication replies")
                 # Metadata was already recorded for the whole batch. Only frames
                 # AFTER this reply may become candidates once auth is validated.
-                return found[0][1], [raw for raw, _ in batch[found[0][0] + 1:]]
+                return found[0][1], [(raw, at) for raw, _, at in batch[found[0][0] + 1:]]
 
     async with phase("public_key", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
         await send("public_key")
@@ -252,9 +262,9 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
         authenticated = True
         emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
 
-    for raw in following:
-        record_candidates(raw)
-        record_diagnostic(raw)
+    for raw, received_at in following:
+        record_candidates(raw, received_at)
+        record_diagnostic(raw, received_at)
 
     async with phase("receive_only", seconds=listen_seconds, emit=emit,
                      timeout=phase_timeout, deadline_is_completion=True):

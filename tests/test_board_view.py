@@ -218,6 +218,7 @@ class BoardViewTests(unittest.TestCase):
         snapshot = self.state.snapshot(now=11, recording=True)
         self.assertEqual(snapshot, {
             "connection": "connected", "freshness": "live", "sample_age_seconds": 1.0,
+            "discharge_count": 0, "discharge_total_seconds": 0,
             "recording": True,
             "recording_elapsed_seconds": None, "recording_bytes": None,
             "battery": {"soc_percent": 73.5, "state_code": 99, "charge_limit_percent": 80},

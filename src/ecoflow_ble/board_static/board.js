@@ -137,6 +137,15 @@
     const code = record(snapshot?.battery).state_code;
     // 0 was confirmed with every input/output unplugged; 1/2 match the CMS enum.
     // Never present a retained state as a current idle/charging/discharging state.
+    let discharge = `Discharging × ${isCount(snapshot?.discharge_count) ? snapshot.discharge_count : UNKNOWN}`;
+    if (isCount(snapshot?.discharge_total_seconds)) {
+      const seconds = snapshot.discharge_total_seconds;
+      const pad = (value) => String(value).padStart(2, "0");
+      const minutes = Math.floor(seconds / 60);
+      const clock = `${pad(minutes % 60)}:${pad(seconds % 60)}`;
+      discharge += ` · Total ${seconds < 3600 ? clock : `${Math.floor(seconds / 3600)}:${clock}`}`;
+    } else discharge += ` · Total ${UNKNOWN}`;
+    field("discharge-summary", discharge);
     const state = freshness === "live" ? ({ 0: "空闲", 1: "放电", 2: "充电" }[code] || "未知状态") : labels[freshness];
     field("battery-state", Number.isInteger(code) ? `${state} · 原码 ${code}` : UNKNOWN);
   }

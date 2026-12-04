@@ -142,8 +142,18 @@ async def exchange_only(*, encode, crc16, generate, write, receive, emit):
             return
 
 
+class ReceivedBytes(bytes):
+    """Bytes-compatible notification carrying its monotonic arrival time."""
+
+    def __new__(cls, raw, *, received_at):
+        value = super().__new__(cls, raw)
+        value.received_at = received_at
+        return value
+
+
 class Inbox:
-    def __init__(self):
+    def __init__(self, *, now=time.monotonic):
+        self.now = now
         self.queue = asyncio.Queue(maxsize=128)
         self.ready = asyncio.Event()
         self.error = None
@@ -157,11 +167,12 @@ class Inbox:
         if self.error is not None:
             raise self.error
 
-    def feed(self, raw):
+    def feed(self, raw, *, received_at=None):
         if len(raw) > 4096 or self.queue.full():
             self.fail(ValueError("Notification capture exceeded bounds"))
             return
-        self.queue.put_nowait(raw)
+        instant = self.now() if received_at is None else received_at
+        self.queue.put_nowait(ReceivedBytes(raw, received_at=instant))
         self.ready.set()
 
     async def receive(self):
@@ -175,7 +186,7 @@ class Inbox:
 async def session(expected, log, *, discover, open_client, codecs, generate, timeout,
                   driver=None, write_limit=1, mode="p511_type7_key_exchange",
                   discovery_owns_timeout=False, driver_owns_timeout=False, phase_seconds=None,
-                  prepare=None):
+                  prepare=None, now=time.monotonic):
     log.emit("session_start", mode=mode, upstream_commit=UPSTREAM_COMMIT,
              authenticated=False, firmware_source="user_report_6.1.0.1_not_verified")
     def bounded(name):
@@ -190,12 +201,15 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
     # only now, while no scan or connection is active; reuse this same device.
     if prepare is not None:
         prepare()
-    inbox = Inbox()
+    inbox = Inbox(now=now)
     closing = False
     matching = False
     def disconnected(_):
         if not closing:
+            disconnected_at = now()
             inbox.fail(ConnectionError("Device disconnected during key exchange"))
+            # Publish before awaiting coroutines resume or teardown advances time.
+            log.emit("connection_lost", disconnected_at=disconnected_at)
 
     async with open_client(device, disconnected) as client:
         try:
@@ -204,12 +218,13 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
             write_handle, notify_handle = transport_handles(services)
             def notification(_, data):
                 try:
+                    received_at = now()
                     raw = bytes(data)
                     log.emit("raw", operation="notification", direction="rx", service_uuid=SERVICE,
                              characteristic_uuid=NOTIFY, hex=raw.hex(), decoded=False, authenticated=False,
                              response_eligible=matching)
                     if matching:
-                        inbox.feed(raw)
+                        inbox.feed(raw, received_at=received_at)
                 except Exception as exc:
                     inbox.fail(exc)
 

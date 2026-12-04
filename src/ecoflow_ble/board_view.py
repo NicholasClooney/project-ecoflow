@@ -7,6 +7,7 @@ state is the reported CMS enum, never inferred from net power or the charge limi
 """
 
 import math
+import time
 from collections.abc import Mapping
 from typing import NamedTuple
 
@@ -44,9 +45,12 @@ class BoardState:
     Call set_connection explicitly; telemetry never authenticates a connection.
     Reconnecting cannot revive readings from a previous connection. The caller
     supplies monotonic seconds to both observe and render_board (no wall clock).
+    Legacy set_connection calls use the injected clock; synthetic timestamps
+    must use that same clock domain, or pass now explicitly on connection changes.
     """
 
-    def __init__(self):
+    def __init__(self, *, now=time.monotonic):
+        self._now = now
         self.connection = "disconnected"
         self.recording = False
         self.recording_error = False
@@ -58,13 +62,22 @@ class BoardState:
         self.last_sample_at = None
         self._samples = {}
         self._generation = 0
+        self.discharge_count = 0
+        self._discharge_seconds = 0.0
+        self._previous_battery_state = None
+        self._battery_observed_at = None
 
-    def set_connection(self, status: str):
+    def set_connection(self, status: str, *, now: float | None = None):
         if (not isinstance(status, str) or not status or len(status) > 32
                 or any(ch not in "abcdefghijklmnopqrstuvwxyz_-" for ch in status)):
             raise ValueError("Connection status must be a short lowercase label")
+        if now is not None and not _finite(now):
+            raise ValueError("now must be finite monotonic seconds")
         if status != self.connection:
+            instant = self._now() if now is None else now
+            self._discharge_seconds = self._discharge_total(instant)
             self._generation += 1
+            self._previous_battery_state = None
         self.connection = status
 
     def observe(self, event: str, data: Mapping, *, received_at: float):
@@ -80,6 +93,8 @@ class BoardState:
         elif event in ("power_candidate", "battery_candidate"):
             readings = data.get("readings")
             if not isinstance(readings, (list, tuple)):
+                if event == "battery_candidate":
+                    self._observe_battery_state([], received_at)
                 return
             for item in readings:
                 if not isinstance(item, Mapping):
@@ -98,12 +113,40 @@ class BoardState:
                     if field == "cms_max_chg_soc" and value > 100:
                         continue
                     candidates.append((field, value))
+        if event == "battery_candidate":
+            self._observe_battery_state(candidates, received_at)
         for key, value in candidates:
             previous = self._samples.get(key)
             if previous is None or received_at >= previous.received_at:
                 self._samples[key] = _Sample(value, received_at, self._generation)
                 if self.last_sample_at is None or received_at > self.last_sample_at:
                     self.last_sample_at = received_at
+
+    def _observe_battery_state(self, candidates, received_at):
+        """Count only consecutive, fresh authenticated battery-state samples."""
+        if self._battery_observed_at is not None and received_at < self._battery_observed_at:
+            return
+        self._battery_observed_at = received_at
+        states = [value for key, value in candidates if key == "cms_chg_dsg_state"]
+        previous = self._previous_battery_state
+        self._discharge_seconds = self._discharge_total(received_at)
+        self._previous_battery_state = None
+        # A missing/ambiguous state, Idle, unknown or offline sample breaks continuity.
+        if self.connection != "connected" or len(states) != 1 or states[0] not in (1, 2):
+            return
+        value = states[0]
+        if (previous is not None and previous.value == 2 and value == 1
+                and 0 <= received_at - previous.received_at <= STALE_AFTER_SECONDS):
+            self.discharge_count += 1
+        self._previous_battery_state = _Sample(value, received_at, self._generation)
+
+    def _discharge_total(self, now):
+        """Project the live interval without mutating it or counting stale time."""
+        previous = self._previous_battery_state
+        if previous is None or previous.value != 1:
+            return self._discharge_seconds
+        duration = max(0.0, min(now - previous.received_at, STALE_AFTER_SECONDS))
+        return self._discharge_seconds + duration
 
     def elapsed(self, now: float) -> int | None:
         """Whole monotonic seconds for the active recorder; UI overrides own no timer."""
@@ -138,6 +181,8 @@ class BoardState:
         elapsed = self.elapsed(now) if recording_visible else None
         return {
             "connection": self.connection,
+            "discharge_count": self.discharge_count,
+            "discharge_total_seconds": int(self._discharge_total(now)),
             "freshness": freshness,
             "sample_age_seconds": (None if self.last_sample_at is None
                                    else float(max(0, now - self.last_sample_at))),
@@ -333,6 +378,8 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         rows.extend(port_row(port) for port in _PORTS)
     if state.debug_visible:
         rows = rows[:2] + _debug_rows(state, now=now, width=width)
+    rows.append([(f"Discharging × {snapshot['discharge_count']} · Total "
+                  f"{_recording_duration(snapshot['discharge_total_seconds'])}", "")])
     connection, freshness = snapshot["connection"], snapshot["freshness"]
     age_seconds = snapshot["sample_age_seconds"]
     pulse = int((1 - math.cos(math.pi * (now % 2))) * 1.5 + 0.5)

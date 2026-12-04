@@ -315,30 +315,43 @@ def candidate_event(event, data):
 
 async def collect_board(operation, *, state, now=time.monotonic, record=None):
     """Collect one authenticated session independently of any UI, on this loop."""
-    from ecoflow_ble.board_diagnostics import BoardDiagnostics, recordable_observation
+    from ecoflow_ble.board_diagnostics import BoardDiagnostics, recordable_observation, validate_observation
     if state.diagnostics is None:
         state.diagnostics = BoardDiagnostics()
     cleanup_unconfirmed = False
 
     def emit(event, **data):
         nonlocal cleanup_unconfirmed
+        received_at = data.pop("frame_received_at", None)
+        if received_at is None:
+            received_at = now()
+        elif type(received_at) not in (int, float) or not math.isfinite(received_at):
+            return
         if event in {"connection_cleanup", "scan_cleanup"} and data.get("status") == "unconfirmed":
             cleanup_unconfirmed = True
-            state.set_connection("disconnected")
+            state.set_connection("disconnected", now=now())
         if event == "protocol_stage" and data.get("status") == "owned_account_authenticated":
-            state.set_connection("connected" if data.get("authenticated", True) is True else "disconnected")
+            state.set_connection("connected" if data.get("authenticated", True) is True else "disconnected", now=now())
+        elif event == "connection_lost":
+            disconnected_at = data.get("disconnected_at")
+            if type(disconnected_at) in (int, float) and math.isfinite(disconnected_at):
+                state.set_connection("disconnected", now=disconnected_at)
         elif event == "phase" and data.get("status") in {"failed", "cancelled"}:
             # The protocol emits this before native cleanup, which may take time.
-            state.set_connection("disconnected")
+            state.set_connection("disconnected", now=now())
         elif event == "connection_cleanup":
-            state.set_connection("disconnected")
+            state.set_connection("disconnected", now=now())
         if event == "board_diagnostic":
             # This producer-only observation has its own strict validators.
             # Never pass its retained encodings into display candidates or HTTP.
             observation = data.get("observation")
             if (state.connection == "connected" and set(data) == {"observation"}
                     and type(observation) is dict and observation.get("authenticated") is True):
-                state.diagnostics.observe(observation, received_at=now())
+                state.diagnostics.observe(observation, received_at=received_at)
+                safe = validate_observation(observation)
+                if safe is not None and safe["recognized_route"] and safe["parse_failure"]:
+                    state.observe("battery_candidate", {"authenticated": True, "readings": []},
+                                  received_at=received_at)
                 if record is not None:
                     safe = recordable_observation(observation)
                     if safe is not None:
@@ -346,15 +359,15 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
             return
         candidate = candidate_event(event, data)
         if candidate is not None:
-            state.observe(event, candidate, received_at=now())
+            state.observe(event, candidate, received_at=received_at)
             if record is not None:
                 record(event, **candidate)
 
-    state.set_connection("connecting")
+    state.set_connection("connecting", now=now())
     try:
         return await operation(emit)
     finally:
-        state.set_connection("disconnected")
+        state.set_connection("disconnected", now=now())
         if cleanup_unconfirmed:
             raise CleanupError("Connection cleanup was not confirmed; check Bluetooth before retrying.") from None
 
@@ -410,7 +423,7 @@ async def present(operation, *, state, render, terminal, now=time.monotonic,
                 if not task.done():
                     task.cancel()
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            state.set_connection("disconnected")
+            state.set_connection("disconnected", now=now())
             failure = next((result for result in results
                             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)), None)
             try:
@@ -469,7 +482,7 @@ async def run_web_board(operation, *, state, port=8473, live_step_seconds=2,
 
 
 def demo(state, *, now, emit=None):
-    state.set_connection("connected")
+    state.set_connection("connected", now=now)
     def observe(event, data):
         if emit is None:
             state.observe(event, data, received_at=now)

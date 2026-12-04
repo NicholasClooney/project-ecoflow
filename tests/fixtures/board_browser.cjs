@@ -78,6 +78,8 @@ const context = {
     output.push({ recording: elements.get("recording").textContent,
                   recording_state: elements.get("recording").dataset.recording,
                   freshness: board.dataset.freshness,
+                  battery_state: elements.get("battery-state").textContent,
+                  discharge_summary: elements.get("discharge-summary").textContent,
                   soc: elements.get("soc").textContent });
   }
   process.stdout.write(JSON.stringify(output));

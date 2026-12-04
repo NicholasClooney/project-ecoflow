@@ -22,6 +22,7 @@ _SPEC.loader.exec_module(web)
 def sample(**changes):
     result = {
         "connection": "connected", "freshness": "live", "sample_age_seconds": 0.25,
+        "discharge_count": 0, "discharge_total_seconds": 0,
         "recording": False,
         "recording_elapsed_seconds": None, "recording_bytes": None,
         "battery": {"soc_percent": 79.5, "state_code": 2, "charge_limit_percent": 80},
@@ -214,7 +215,9 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                     status, _, body = await request(port)
                 self.assertEqual(status, 200)
                 value = json.loads(body)
-                self.assertEqual(set(value), set(sample()))
+                optional = {"discharge_count", "discharge_total_seconds"}
+                expected = set(sample()) if isinstance(source, dict) and source else set(sample()) - optional
+                self.assertEqual(set(value), expected)
                 self.assertEqual(value["battery"], dict.fromkeys(sample()["battery"]))
                 self.assertEqual(value["totals"], dict.fromkeys(sample()["totals"]))
                 self.assertEqual(value["ports"], {p: dict.fromkeys(sample()["ports"][p]) for p in sample()["ports"]})
