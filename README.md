@@ -3,14 +3,21 @@
 A small Python CLI for inspecting an EcoFlow RAPID Pro **20,000mAh / 230W**
 (built-in 100W C1 cable, user-reported firmware **6.1.0.1**) from macOS.
 
-**RAPID Pro 230W telemetry compatibility is unverified.** This version scans
+**P511 SOC has one limited live App comparison; broader RAPID Pro 230W telemetry
+compatibility remains unverified.** This version scans
 advertisements and inventories GATT with the default commands. Optional,
 explicitly invoked P511/Type7 diagnostics support a public-key exchange and
 a separately gated encrypted session for the exact locally evidenced candidate.
 The public-key exchange and no-account key-info/auth-status path each succeeded
-in a hardware trial. Owned-account authentication and the optional SOC candidate
-have only offline tests. None provides verified proprietary telemetry. The only implemented telemetry
-profile is the Bluetooth standard Battery
+in a hardware trial. A later owned-account session authenticated successfully and
+recorded five SOC candidates displayed as 79.479%; the user reported fresh 79%
+readings in the official App before and after that session. This supports only
+one SOC point on the same P511 with user-reported firmware 6.1.0.1, at the App's
+integer display resolution. It does not establish decimal accuracy or rounding
+behavior. See the [sanitized validation record](validation/2026-12-04-p511-soc.md)
+for event times and missing App timestamps. Runtime candidates remain unverified;
+every future sample needs its own comparison. The only implemented standard
+telemetry profile is the Bluetooth standard Battery
 Service, if the selected device exposes a single readable Battery Level.
 That profile supplies integer SOC only; it does not supply input/output power
 or per-port V/A/W. Missing values remain `null` / absent, never fabricated zeroes.
@@ -118,13 +125,14 @@ read. UTC clock adjustments do not determine capture duration; monotonic time
 does. Raw files are flushed per event, but not fsynced after every sample.
 
 **The requested input-interruption and output-voltage study remains blocked**
-until this exact model's authentication and field mapping are evidenced. SOC
+until the relevant power/voltage fields on this exact model are mapped and
+independently compared. One successful owned-account session and one SOC point
+do not establish those fields. SOC
 alone cannot answer those questions. The observations in the existing blog do
 not establish a 52W ceiling or diagnose port noise, and this project makes no
-such claims. Future support requires raw advertisements/GATT from the selected
-device, a justified read-only handshake and telemetry mapping, and a fresh App
-comparison. Only then should a narrowly scoped authentication/subscription
-implementation and any necessary crypto/protobuf dependency be added.
+such claims. Extending support requires separate field evidence and fresh App
+comparisons before expanding the existing bounded authentication/subscription
+implementation or its recording allowlist.
 
 ## Optional P511/Type7 pre-auth diagnostic
 
@@ -212,13 +220,15 @@ can call `TimeCommands.async_send_all()` and send UTC/RTC updates. P521's fixed
 `homeassistant` identity, lowercase auth token and `DisplayPropertyUpload`
 mapping also remain specific to its 320W adapter; none are assumed for P511.
 
-## Optional encrypted Type7 diagnostic (offline implementation)
+## Optional encrypted Type7 diagnostic
 
 The early public-key-only implementation completed one P511 hardware trial
 on 2026-12-04. The later no-account trial completed all three stages,
 with a two-byte status matching the reviewed layout and confirmed native
-disconnect. Neither trial authenticated an account or verified telemetry. The
-command below is offline:
+disconnect. Neither trial authenticated an account or verified telemetry. A later
+2026-12-04 owned-account trial authenticated and produced the limited SOC
+comparison recorded [here](validation/2026-12-04-p511-soc.md); this does not certify
+the protocol or other telemetry fields. The command below is offline:
 
 ```sh
 uv sync --python 3.13 --extra type7
@@ -381,7 +391,8 @@ Only protobuf field **262**, wire type **5** (little-endian float32), is read,
 following
 [DisplayPropertyUpload.cms_batt_soc](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/proto/dev_apl_comm.proto#L2159).
 The original P521 fixture yields 88%; this is not evidence that P511 uses the
-same layout or field meaning.
+same layout or field meaning. The separate P511 hardware trial below provides
+only single-point evidence for this candidate, not a general mapping validation.
 
 The complete protobuf structure must be well formed. A missing, duplicate,
 wrong-wire-type, nonfinite or out-of-range value (outside 0..100) yields no
@@ -420,7 +431,26 @@ uv run python type7_auth.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
 
 The CLI never automatically marks a candidate verified. A report must retain
 the actual candidate and fresh App times/values, session success and the gap
-between observations. This remains a short trial, not hours-long capture.
+between observations. If an App timestamp was not recorded, label it unknown
+and attribute the reading to its source; do not infer a timestamp or time gap.
+This remains a short trial, not hours-long capture.
+
+On 2026-12-04, the user ran the fixed launcher and reported fresh **79%** App
+readings before and after the Mac session on the same P511 / firmware 6.1.0.1.
+The private event record confirms owned-account authentication, five candidates
+displayed as **79.479%** from **13:53:37.599Z to 13:53:41.610Z**, and confirmed
+native disconnect. The readings are consistent at the App's integer display
+resolution for this one SOC point. Exact App UTC times and the App-to-CLI gaps
+were not recorded in the supplied evidence; the comparison is user-reported
+and sequential, not simultaneous. Five repeated values are one point in one
+session, not five independent validations. See the
+[sanitized validation record](validation/2026-12-04-p511-soc.md).
+
+This observation does not verify three-decimal precision, the App's rounding
+rule, other SOC ranges, other devices/firmware, any power field, or sustained
+capture. Keep `candidate/unverified`, `verified: false`, `app_verified: false`
+and `telemetry_available: false` unchanged in runtime output; this historical
+comparison does not certify future samples.
 
 ## Offline checks
 
