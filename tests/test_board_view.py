@@ -3,6 +3,7 @@
 import json
 import re
 import unittest
+from types import SimpleNamespace
 
 
 from ecoflow_ble.board_view import BoardState, render_board
@@ -305,6 +306,107 @@ class BoardViewTests(unittest.TestCase):
                 self.assertIn("\x1b[38;5;214m", colored)
                 self.assertIn("\x1b[32m", colored)
                 self.assertIn("\x1b[2m", colored)
+
+
+class BoardDebugTests(unittest.TestCase):
+    def setUp(self):
+        self.state = BoardState()
+        self.state.set_connection("connected")
+        observe(self.state, "soc_candidate", value=73)
+        self.data = {
+            "received": 42, "rate_hz": 2.5, "parse_failures": 3,
+            "unknown_routes": [{"route": "01:02:03", "length": 20, "count": 4}],
+            "unknown_fields": [{"field_number": 405, "wire_type": 2, "length": 8,
+                                "count": 3, "last_seen_at": 8}],
+        }
+        self.state.diagnostics = SimpleNamespace(snapshot=lambda *, now: self.data)
+
+    def test_switching_debug_preserves_board_state_and_public_json_snapshot(self):
+        self.assertFalse(self.state.debug_visible)
+        board = render(self.state)
+        snapshot = self.state.snapshot(now=10)
+        self.assertIn("Battery 73.0%", board)
+        self.assertNotIn("Stats for nerds", board)
+        self.state.debug_visible = True
+        debug = render(self.state, recording=True)
+        for expected in ("Stats for nerds", "Received 42", "Rate 2.5 Hz", "Parse failures 3",
+                         "route 01:02:03 · len 20 · count 4", "field 405 · wire 2 · len 8",
+                         "count 3 · last 2.0s ago", "Live", "REC on", "r record", "d board"):
+            self.assertIn(expected, debug)
+        self.assertNotIn("Battery", debug)
+        self.assertTrue(debug.endswith("q / Esc quit · Ctrl-C exit"))
+        self.assertEqual(self.state.snapshot(now=10), snapshot)
+        self.state.debug_visible = False
+        self.assertEqual(render(self.state), board)
+
+    def test_debug_is_read_on_render_and_hidden_debug_does_not_read_diagnostics(self):
+        def unavailable(*, now):
+            raise AssertionError("hidden debug must not read diagnostics")
+        self.state.diagnostics = SimpleNamespace(snapshot=unavailable)
+        self.assertIn("Battery 73.0%", render(self.state))
+        self.state.diagnostics = SimpleNamespace(snapshot=lambda *, now: {
+            **self.data, "rate_hz": 10 / now,
+        })
+        self.state.debug_visible = True
+        self.assertIn("Rate 1.0 Hz", render(self.state, now=10))
+        later = render(self.state, now=20)
+        self.assertIn("Rate 0.5 Hz", later)
+        self.assertIn("last 12.0s ago", later)
+        self.assertIn("Stale", later)
+
+    def test_missing_diagnostics_and_empty_lists_are_explicit(self):
+        self.state.debug_visible = True
+        self.state.diagnostics = None
+        self.assertIn("Diagnostics unavailable", render(self.state))
+        self.state.diagnostics = SimpleNamespace(snapshot=lambda *, now: {
+            "received": 0, "rate_hz": 0.0, "parse_failures": 0,
+            "unknown_routes": [], "unknown_fields": [],
+        })
+        text = render(self.state)
+        self.assertIn("Received 0", text)
+        self.assertEqual(text.count("None observed"), 2)
+
+    def test_nested_candidate_names_are_qualified_and_extra_payload_is_not_rendered(self):
+        entry = self.data["unknown_fields"][0]
+        entry.update(parent_field_number=12, candidate_name="upstream_name", raw="PRIVATE")
+        self.data.update(raw="PRIVATE", device_id="PRIVATE")
+        self.data["unknown_routes"][0]["payload"] = "PRIVATE"
+        self.state.debug_visible = True
+        text = render(self.state)
+        self.assertIn("field 12.405", text)
+        self.assertIn("candidate: upstream_name", text)
+        self.assertNotIn("PRIVATE", text)
+
+    def test_long_lists_are_limited_and_labels_cannot_inject_terminal_controls(self):
+        self.state.debug_visible = True
+        self.data["unknown_routes"] *= 100
+        self.data["unknown_fields"] *= 100
+        for width in (32, 44, 80, 100):
+            with self.subTest(width=width):
+                text = render(self.state, width=width)
+                self.assertIn(" more", text)
+                self.assertLessEqual(len(text.splitlines()), 27)
+                self.assertLess(text.count("field 405"), 10)
+                self.assertTrue(all(len(line) <= width for line in text.splitlines()))
+        self.data["unknown_routes"] = [{"route": "route\x1b[2J\nname", "length": 8, "count": 1}]
+        self.data["unknown_fields"] = [{**self.data["unknown_fields"][0],
+                                       "candidate_name": "name\x1b[2J\n" + "x" * 500}]
+        text = render(self.state)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("route?[2J?name", text)
+        self.assertIn("candidate: name?[2J?", " ".join(text.split()))
+        self.assertIn("...", text)
+        self.assertNotIn("x" * 65, text)
+
+    def test_debug_colors_and_plain_text_fit_wide_narrow_and_tiny_terminals(self):
+        self.state.debug_visible = True
+        for width in (1, 12, 30, 44, 73, 74, 100):
+            with self.subTest(width=width):
+                plain = render(self.state, width=width)
+                colored = render(self.state, width=width, color=True)
+                self.assertEqual(ANSI.sub("", colored), plain)
+                self.assertTrue(all(len(line) <= width for line in plain.splitlines()))
+                self.assertNotIn("\x1b", plain)
 
 
 if __name__ == "__main__":

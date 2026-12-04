@@ -50,6 +50,8 @@ class BoardState:
         self.connection = "disconnected"
         self.recording = False
         self.recording_error = False
+        self.debug_visible = False
+        self.diagnostics = None
         self.live_step_seconds = 2.0
         self.last_sample_at = None
         self._samples = {}
@@ -195,6 +197,60 @@ def _fit(spans, width, color):
     return lines
 
 
+def _diagnostic_label(value, limit=64):
+    """Keep externally named labels bounded and free of terminal controls."""
+    original = str(value)
+    text = "".join(char if " " <= char <= "~" else "?" for char in original[:limit])
+    return text + ("..." if len(original) > limit else "")
+
+
+def _debug_rows(state, *, now, width):
+    rows = [[("Stats for nerds", "title")]]
+    if state.diagnostics is None:
+        return rows + [[("Diagnostics unavailable", "dim")]]
+    snapshot = state.diagnostics.snapshot(now=now)
+    rows.append([(f"Received {snapshot['received']} · Rate {snapshot['rate_hz']:.1f} Hz"
+                  f" · Parse failures {snapshot['parse_failures']}", "")])
+
+    def group(title, entries, describe, budget):
+        rows.append([(title, "title")])
+        if not entries:
+            rows.append([("None observed", "dim")])
+            return
+        # Limit physical lines, not just entries: narrow terminals and long
+        # candidate names must not turn the board into an unbounded list.
+        used = shown = 0
+        for entry in entries:
+            row = [(describe(entry), "")]
+            size = len(_fit(row, width, False))
+            if used + size > budget:
+                break
+            rows.append(row)
+            used += size
+            shown += 1
+        if shown < len(entries):
+            rows.append([(f"+ {len(entries) - shown} more", "dim")])
+
+    def route(entry):
+        return (f"route {_diagnostic_label(entry['route'])} · len {entry['length']}"
+                f" · count {entry['count']}")
+
+    def field(entry):
+        number = str(entry['field_number'])
+        if entry.get('parent_field_number') is not None:
+            number = f"{entry['parent_field_number']}.{number}"
+        age = max(0, now - entry['last_seen_at'])
+        text = (f"field {number} · wire {entry['wire_type']} · len {entry['length']}"
+                f" · count {entry['count']} · last {age:.1f}s ago")
+        if entry.get('candidate_name'):
+            text += f" · candidate: {_diagnostic_label(entry['candidate_name'])}"
+        return text
+
+    group("Unknown routes (len: bytes)", snapshot['unknown_routes'], route, 4)
+    group("Unknown protobuf fields (len: bytes)", snapshot['unknown_fields'], field, 7)
+    return rows
+
+
 def render_board(state: BoardState, *, now: float, width: int, color: bool,
                  recording: bool | None = None) -> str:
     """Return a frame without cursor movement, terminal I/O or a trailing newline.
@@ -238,6 +294,8 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         rows.extend(_join([port_row(a), port_row(b)]) for a, b in (("C1", "C2"), ("C3", "C4")))
     else:
         rows.extend(port_row(port) for port in _PORTS)
+    if state.debug_visible:
+        rows = rows[:2] + _debug_rows(state, now=now, width=width)
     connection, freshness = snapshot["connection"], snapshot["freshness"]
     age_seconds = snapshot["sample_age_seconds"]
     pulse = int((1 - math.cos(math.pi * (now % 2))) * 1.5 + 0.5)
@@ -259,5 +317,6 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         indicator,
         recorder,
     ]))
+    rows.append([("r record · d " + ("board" if state.debug_visible else "debug"), "dim")])
     rows.append([("q / Esc quit · Ctrl-C exit", "dim")])
     return "\n".join(line for row in rows for line in _fit(row, width, color))

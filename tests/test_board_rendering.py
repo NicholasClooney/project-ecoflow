@@ -116,6 +116,37 @@ class StatusRendering(unittest.TestCase):
                 self.assertEqual(output.getvalue(), first)
                 self.assertNotIn('\033', output.getvalue())
 
+    def test_debug_toggle_reuses_the_terminal_block_and_clears_old_rows(self):
+        from types import SimpleNamespace
+        for no_color in (False, True):
+            output = io.StringIO()
+            output.isatty = lambda: True
+            terminal = Terminal(output, environment={'NO_COLOR': ''} if no_color else {},
+                                terminal_width=lambda: 80)
+            state = live_state()
+            state.diagnostics = SimpleNamespace(snapshot=lambda *, now: {
+                'received': 20, 'rate_hz': 1.0, 'parse_failures': 0,
+                'unknown_routes': [], 'unknown_fields': [],
+            })
+            normal = frame(state, color=terminal.color)
+            terminal.draw(normal)
+            state.debug_visible = True
+            debug = frame(state, color=terminal.color)
+            terminal.draw(debug)
+            self.assertEqual(terminal.previous, debug.splitlines())
+            before = len(output.getvalue())
+            terminal.draw(debug)
+            self.assertEqual(len(output.getvalue()), before)
+            state.debug_visible = False
+            terminal.draw(frame(state, color=terminal.color))
+            self.assertEqual(terminal.previous, normal.splitlines())
+            self.assertNotIn('\033[2J', output.getvalue())
+            self.assertNotIn('\033[?1049', output.getvalue())
+            self.assertEqual(output.getvalue().count('EcoFlow RAPID Pro'), 1)
+            if no_color:
+                self.assertNotRegex(output.getvalue(), r'\033\[[0-9;]*m')
+            terminal.restore()
+
     def test_bold_title_and_independent_thin_rule_fit_even_narrow_frames(self):
         for width in [1, 12, 80]:
             colored = frame(live_state(), width=width)

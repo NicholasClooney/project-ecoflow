@@ -11,6 +11,7 @@ class ExitKeys:
     def __init__(self):
         self.mode = "plain"
         self.record_toggles = 0
+        self.debug_toggles = 0
 
     @property
     def pending_escape(self):
@@ -29,10 +30,12 @@ class ExitKeys:
                 return True
             elif byte == ord("r"):
                 self.record_toggles += 1
+            elif byte == ord("d"):
+                self.debug_toggles += 1
         return False
 
 
-async def wait_for_exit(stream, *, escape_seconds=0.15, on_record=None):
+async def wait_for_exit(stream, *, escape_seconds=0.15, on_record=None, on_debug=None):
     """Read only an already-authenticated interactive panel's input.
 
     A short Escape ambiguity window permits split arrow-key sequences. ISIG
@@ -66,6 +69,10 @@ async def wait_for_exit(stream, *, escape_seconds=0.15, on_record=None):
             if on_record is not None:
                 for _ in range(toggles):
                     on_record()
+            toggles, keys.debug_toggles = keys.debug_toggles, 0
+            if on_debug is not None:
+                for _ in range(toggles):
+                    on_debug()
             if exiting:
                 finish()
             elif keys.pending_escape:

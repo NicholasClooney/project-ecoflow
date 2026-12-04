@@ -107,6 +107,71 @@ class PTY:
 
 
 class KeySequences(unittest.TestCase):
+    def test_only_plain_d_toggles_debug_and_keeps_record_and_exit_keys(self):
+        for sequence in (b'\x1bd', b'\x1b[d', b'\x1bOd', b'\x1b[1;5d', b'D'):
+            for chunks in ([sequence], [bytes([byte]) for byte in sequence]):
+                with self.subTest(chunks=chunks):
+                    parser = ExitKeys()
+                    for chunk in chunks:
+                        self.assertFalse(parser.feed(chunk))
+                    self.assertEqual(parser.debug_toggles, 0)
+                    self.assertEqual(parser.record_toggles, 0)
+                    self.assertFalse(parser.pending_escape)
+                    self.assertFalse(parser.feed(b'drddr'))
+                    self.assertEqual(parser.debug_toggles, 3)
+                    self.assertEqual(parser.record_toggles, 2)
+                    self.assertTrue(parser.feed(b'q'))
+
+    def test_debug_and_record_callbacks_work_together_and_restore_terminal(self):
+        script = '''
+import asyncio, sys
+from ecoflow_ble.board_keys import wait_for_exit
+from ecoflow_ble.board_view import BoardState
+state = BoardState()
+def debug():
+    state.debug_visible = not state.debug_visible
+    print('DEBUG', state.debug_visible, flush=True)
+def record():
+    state.recording = not state.recording
+    print('RECORD', state.recording, flush=True)
+asyncio.run(wait_for_exit(sys.stdin, on_debug=debug, on_record=record))
+print('DONE', flush=True)
+'''
+        with PTY(['-c', script], no_color=True) as terminal:
+            terminal.ready()
+            os.write(terminal.master, b'\x1bd\x1b[d\x1bOdDdr')
+            terminal.until(lambda: b'DEBUG True' in terminal.output and b'RECORD True' in terminal.output)
+            os.write(terminal.master, b'ddr')
+            terminal.until(lambda: b'DEBUG False' in terminal.output and b'RECORD False' in terminal.output)
+            os.write(terminal.master, b'dq')
+            code, output = terminal.finish()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(output.count('DEBUG True'), 2)
+            self.assertEqual(output.count('DEBUG False'), 2)
+            self.assertEqual(output.count('RECORD True'), 1)
+            self.assertEqual(output.count('RECORD False'), 1)
+            self.assertIn('DONE', output)
+
+    def test_optional_debug_callback_and_callback_failure_restore_terminal(self):
+        for callback in ('None', 'fail'):
+            script = '''
+import asyncio, sys
+from ecoflow_ble.board_keys import wait_for_exit
+def fail():
+    raise RuntimeError('synthetic debug failure')
+try:
+    asyncio.run(wait_for_exit(sys.stdin, on_debug=CALLBACK))
+except RuntimeError as error:
+    print(error, flush=True)
+'''.replace('CALLBACK', callback)
+            with self.subTest(callback=callback), PTY(['-c', script]) as terminal:
+                terminal.ready()
+                os.write(terminal.master, b'dq')
+                code, output = terminal.finish()
+                self.assertEqual(code, 0, output)
+                if callback == 'fail':
+                    self.assertIn('synthetic debug failure', output)
+
     def test_lowercase_q_and_escape_are_distinct_from_arrow_and_alt_sequences(self):
         for sequence in [b'\x1b[A', b'\x1b[B', b'\x1bOC', b'\x1b[1;5D', b'\x1bq', b'Q']:
             parser = ExitKeys()
