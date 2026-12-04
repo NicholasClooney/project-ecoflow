@@ -35,10 +35,11 @@ def _varint(data, pos):
 
 
 
-def wire_fields(payload):
-    """Validate wire boundaries; expose slices without interpreting unknown data."""
+def wire_entries(payload):
+    """Validate boundaries and retain each exact protobuf field encoding."""
     pos = 0
     while pos < len(payload):
+        encoded_start = pos
         tag, pos = _varint(payload, pos)
         field, wire_type = tag >> 3, tag & 7
         if not 1 <= field < (1 << 29):
@@ -56,7 +57,13 @@ def wire_fields(payload):
             raise ValueError("Unreviewed protobuf wire type")
         if pos > len(payload):
             raise ValueError("Truncated protobuf field")
-        yield field, wire_type, payload[start:pos]
+        yield field, wire_type, payload[start:pos], payload[encoded_start:pos]
+
+
+def wire_fields(payload):
+    """Validate wire boundaries; expose slices without interpreting unknown data."""
+    for field, wire_type, data, _ in wire_entries(payload):
+        yield field, wire_type, data
 
 
 def display_payload(raw, codecs):
@@ -153,3 +160,109 @@ def candidate_battery(raw, codecs):
     if readings is None:
         return None
     return [item for item in readings if item["field_number"] in BATTERY_FIELDS]
+
+
+DISPLAY_ROUTE_TEXT = DISPLAY_ROUTE.hex(":").upper()
+
+
+def reviewed_scalar(field, wire_type, data, *, parent=None):
+    """Decode only reviewed numeric leaves; labels remain upstream candidates."""
+    if parent is not None:
+        if parent not in PORT_FIELDS or field not in PORT_VALUES:
+            raise ValueError("Unreviewed nested scalar")
+        name, _ = PORT_VALUES[field]
+        value_type = "float32"
+    elif field == 262:
+        name, value_type = "cms_batt_soc", "float32"
+    elif field in TOTAL_FIELDS:
+        name, value_type = TOTAL_FIELDS[field], "float32"
+    elif field in BATTERY_FIELDS:
+        name, value_type = BATTERY_FIELDS[field]
+    else:
+        raise ValueError("Unreviewed scalar")
+    if value_type == "float32":
+        value = _float32(data, wire_type)
+        if parent is None and field == 262 and not 0 <= value <= 100:
+            raise ValueError("Out-of-range SOC")
+    else:
+        if wire_type != 0:
+            raise ValueError("Changed uint32 wire type")
+        value, end = _varint(data, 0)
+        if end != len(data) or value > 0xFFFFFFFF:
+            raise ValueError("Out-of-range uint32")
+    return dict(candidate_name=name, value=value, value_type=value_type, status="candidate")
+
+
+def diagnostic_observation(raw, codecs):
+    """After authentication only: safe metadata and reviewed scalar encodings.
+
+    No full header, frame, unknown value or nested container escapes. Nested
+    leaves retain their own original tag/value bytes and a numeric parent path;
+    the original enclosing length is deliberately not retained as an encoding.
+    Authentication-command frames are excluded even when malformed.
+    """
+    if len(raw) > 16 and raw[16] == 0x35:
+        return None
+    route = raw[12:18].hex(":").upper() if len(raw) >= 18 else "unavailable"
+    observation = dict(authenticated=True, route=route, length=len(raw),
+                       recognized_route=route == DISPLAY_ROUTE_TEXT,
+                       parse_failure=False, recordable=False,
+                       unknown_fields=[], retained_fields=[])
+    payload = display_payload(raw, codecs)
+    if payload is None:
+        observation["parse_failure"] = True
+        return observation
+    retained = []
+    unknown = observation["unknown_fields"]
+
+    def keep(field, wire, data, encoded, parent=None):
+        reviewed_scalar(field, wire, data, parent=parent)
+        item = dict(field_number=field, wire_type=wire, encoded_hex=encoded.hex())
+        if parent is not None:
+            item["parent_field_number"] = parent
+        retained.append(item)
+
+    def withheld(field, wire, data, parent=None):
+        item = dict(field_number=field, wire_type=wire, length=len(data))
+        if parent is not None:
+            item["parent_field_number"] = parent
+        unknown.append(item)
+
+    seen = set()
+    try:
+        for field, wire, data, encoded in wire_entries(payload):
+            reviewed = field in TOTAL_FIELDS or field in BATTERY_FIELDS or field == 262
+            if not reviewed and field not in PORT_FIELDS:
+                withheld(field, wire, data)
+                continue
+            if field in seen:
+                raise ValueError("Duplicate reviewed field")
+            seen.add(field)
+            if reviewed:
+                try:
+                    keep(field, wire, data, encoded)
+                except ValueError:
+                    withheld(field, wire, data)
+                    raise
+            else:
+                if wire != 2:
+                    withheld(field, wire, data)
+                    raise ValueError("Changed nested message wire type")
+                nested_seen = set()
+                for subfield, subwire, subdata, subencoded in wire_entries(data):
+                    if subfield not in PORT_VALUES:
+                        withheld(subfield, subwire, subdata, field)
+                        continue
+                    if subfield in nested_seen:
+                        raise ValueError("Duplicate reviewed nested field")
+                    nested_seen.add(subfield)
+                    try:
+                        keep(subfield, subwire, subdata, subencoded, field)
+                    except ValueError:
+                        withheld(subfield, subwire, subdata, field)
+                        raise
+    except (ValueError, struct.error):
+        observation["parse_failure"] = True
+        return observation
+    observation.update(recordable=True, retained_fields=retained)
+    return observation

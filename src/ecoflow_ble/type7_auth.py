@@ -14,7 +14,10 @@ from types import SimpleNamespace
 
 from ecoflow_ble.capture import Capture, default_path, positive_seconds, private_sample_paths, utc_now
 from ecoflow_ble.discovery import phase
-from ecoflow_ble.display import BATTERY_FIELDS, PORT_FIELDS, TOTAL_FIELDS, candidate_battery, candidate_power
+from ecoflow_ble.display import (
+    BATTERY_FIELDS, PORT_FIELDS, TOTAL_FIELDS, candidate_battery, candidate_power,
+    diagnostic_observation,
+)
 from ecoflow_ble.soc import candidate_soc
 from ecoflow_ble.type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run, run_discovery
 from ecoflow_ble.upstream import UPSTREAM_COMMIT, load_session_primitives
@@ -64,7 +67,7 @@ def strict_packet(raw, codecs):
 
 async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=None,
                             listen_seconds=5, generate=None, now=utc_now,
-                            phase_seconds=20, phase_timeout=asyncio.timeout):
+                            phase_seconds=20, phase_timeout=asyncio.timeout, telemetry_diagnostics=False):
     """Three fixed writes without identity, four with explicit owned identity.
 
     Authentication succeeds ONLY on the matching 35:86 response with payload 00.
@@ -148,8 +151,15 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                  evidence_schema="dev_apl_comm.DisplayPropertyUpload", p511_mapping="unverified",
                  interpretation="raw; units, signs and state enums unverified", **frame)
 
+    def record_diagnostic(raw):
+        if authenticated and telemetry_diagnostics:
+            observation = diagnostic_observation(raw, codecs)
+            if observation is not None:
+                emit("board_diagnostic", observation=observation)
+
     def observe(raw, packet):
         record_candidates(raw)
+        record_diagnostic(raw)
         if packet is None:
             # Could be an unrecognized authentication layout. Do not persist it.
             emit("unknown_frame", stage="decrypted", bytes=len(raw), plaintext_saved=False)
@@ -244,6 +254,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
 
     for raw in following:
         record_candidates(raw)
+        record_diagnostic(raw)
 
     async with phase("receive_only", seconds=listen_seconds, emit=emit,
                      timeout=phase_timeout, deadline_is_completion=True):

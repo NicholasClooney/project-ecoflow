@@ -188,6 +188,60 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                                        user_id=f.user_id if authenticate else None, listen_seconds=0,
                                        now=lambda: "2026-12-04T16:00:00.123Z")
 
+    async def test_board_diagnostics_are_opt_in_authenticated_and_exclude_auth_in_same_batch(self):
+        for authenticate, diagnostics in [(False, True), (True, False), (True, True)]:
+            f = self.fixture()
+            marker = b"PRIVATE-SERIAL-AND-KEY"
+            raw = display_frame(f.codecs, numeric(3, 1) + message(392, marker))
+            ciphertext = await f.encrypt_raw(raw)
+            auth_again = await f.encrypted_reply(0x86, b"\x00")
+            f.hooks.before_status = ciphertext
+            f.hooks.before_auth = ciphertext
+            # Same batch, a genuine auth frame, then a split subsequent frame.
+            f.hooks.auth_chunks = [ciphertext + auth_again + ciphertext[:9], ciphertext[9:]]
+            await encrypted_session(codecs=f.codecs, serial=f.serial, write=f.write, receive=f.receive,
+                emit=f.emit, generate=f.generate, user_id=f.user_id if authenticate else None,
+                listen_seconds=0, telemetry_diagnostics=diagnostics)
+            rows = [row for row in f.records if row['event'] == 'board_diagnostic']
+            if not authenticate or not diagnostics:
+                self.assertEqual(rows, [])
+                continue
+            self.assertEqual(len(rows), 2)
+            boundary = next(i for i, row in enumerate(f.records)
+                            if row.get('status') == 'owned_account_authenticated')
+            self.assertTrue(all(i > boundary for i, row in enumerate(f.records)
+                                if row['event'] == 'board_diagnostic'))
+            self.assertTrue(all(row['observation']['recordable'] for row in rows))
+            text = json.dumps(rows)
+            for secret in [marker.decode(), marker.hex(), f.token.decode(), f.serial.decode(), f.user_id]:
+                self.assertNotIn(secret, text)
+
+    async def test_diagnostic_invalid_and_unknown_frames_are_statistics_only_after_auth(self):
+        f = self.fixture()
+        valid = display_frame(f.codecs, numeric(3, 1))
+        invalid = valid[:-1] + bytes([valid[-1] ^ 1])
+        unknown = display_frame(f.codecs, message(392, b"PRIVATE"),
+                                route=bytes.fromhex('02210100fe16'))
+        f.hooks.auth_chunks = [await f.encrypt_raw(invalid) + await f.encrypt_raw(unknown)]
+        await encrypted_session(codecs=f.codecs, serial=f.serial, write=f.write, receive=f.receive,
+            emit=f.emit, generate=f.generate, user_id=f.user_id, listen_seconds=0,
+            telemetry_diagnostics=True)
+        rows = [row['observation'] for row in f.records if row['event'] == 'board_diagnostic']
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row['parse_failure'] and not row['recordable'] for row in rows))
+        self.assertEqual([row['recognized_route'] for row in rows], [True, False])
+        self.assertTrue(all(row['retained_fields'] == [] for row in rows))
+        self.assertNotIn(b"PRIVATE".hex(), json.dumps(rows))
+
+    async def test_rejected_owned_identity_never_emits_diagnostics(self):
+        f = self.fixture('rejected')
+        f.hooks.before_auth = await f.encrypt_raw(display_frame(f.codecs, numeric(3, 1)))
+        with self.assertRaises(PermissionError):
+            await encrypted_session(codecs=f.codecs, serial=f.serial, write=f.write, receive=f.receive,
+                emit=f.emit, generate=f.generate, user_id=f.user_id, listen_seconds=0,
+                telemetry_diagnostics=True)
+        self.assertFalse(any(row['event'] == 'board_diagnostic' for row in f.records))
+
     async def test_battery_is_authenticated_typed_timestamped_and_never_carried_forward(self):
         for authenticate in [False, True]:
             f = self.fixture()
@@ -275,6 +329,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         result = await self.operation(f, authenticate=True)
         self.assertEqual(f.writes, ["public_key", "key_info", "auth_status", "owned_account_auth"])
         self.assertEqual(result, dict(status="authenticated_capture_only", authenticated=True, soc_candidates=0, power_candidates=0))
+        self.assertFalse(any(row["event"] == "board_diagnostic" for row in f.records))
         candidates = [r for r in f.records if r.get("candidate_p521_command")]
         self.assertTrue(candidates)
         self.assertTrue(all(not r["fields_verified"] and not r["app_verified"] for r in candidates))

@@ -70,7 +70,12 @@ class BoardRecorder:
         if self.capture is None:
             return
         from ecoflow_ble.board import candidate_event
-        candidate = candidate_event(event, data)
+        if event == "board_diagnostic":
+            from ecoflow_ble.board_diagnostics import diagnostic_record
+            candidate = (diagnostic_record(data["observation"])
+                         if set(data) == {"observation"} else None)
+        else:
+            candidate = candidate_event(event, data)
         if candidate is None:
             return
         try:
