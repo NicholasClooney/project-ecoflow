@@ -6,3 +6,4 @@ dist/
 captures/
 .coverage
 htmlcov/
+/local-drafts/

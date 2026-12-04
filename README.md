@@ -106,6 +106,11 @@ optionally records private allowlisted candidates; IDs and keys are excluded.
 Interactive demo accepts the same exit keys; add `--once` for a single frame.
 Press `r` after authentication to start/stop a new private recording. See the
 [board guide](docs/board.md) for file names, format and Live-dot timing.
+Storage reference: a 4 min 52.465 s P511 recording used 1,040,645 bytes,
+equivalent to **about 2.1 MB per 10 minutes** (12.8 MB/hour, decimal units).
+That measurement predates the expanded diagnostic/retained-field recording
+format; current recordings may be larger. Use the board's REC elapsed time and
+file-size indicators to measure your session's actual storage rate.
 
 The other installed commands are `ecoflow-type7` (public-key diagnostic),
 `ecoflow-type7-session` (encrypted diagnostic), and `ecoflow-account` (local

@@ -19,3 +19,6 @@ certify future samples. Private captures and design drafts are not included.
   installed entry points and wheel/sdist boundaries.
 - [Live board observation](2026-12-04-live-board.md): local unplugged-device
   state `0` observation and its display limits.
+
+- [Input cycling and SOC discrepancy](2026-12-04-input-cycling-and-soc.md):
+  summarized charge-limit observations, integration method and measurement limits.
