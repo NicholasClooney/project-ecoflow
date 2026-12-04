@@ -87,7 +87,8 @@ reporting telemetry as validated. Old blog screenshots and synthetic fixtures
 are not live verification. The CLI intentionally does not auto-certify a match.
 
 For the optional standard Battery Service profile only, after live comparison,
-`ecoflow-probe --capture battery-service --seconds 10800` allows a three-hour run.
+`ecoflow-probe --device 'UUID-FROM-THIS-MAC' --capture battery-service --seconds 10800`
+allows a three-hour run.
 This does not apply to the bounded Type7 samplers. Disconnection or read failure ends the session nonzero; reconnect
 manually into a **new file** so gaps stay visible. Use `--timeout` to bound each
 read. UTC clock adjustments do not determine capture duration; monotonic time

@@ -66,6 +66,7 @@ login response or private browser data.
 
 ```sh
 uv build
+ECOFLOW_TEST_DIST="$PWD/dist" uv run python -m unittest discover -s tests -p test_distribution.py -v
 uv venv /path/to/isolated-env --python 3.13
 uv pip install --python /path/to/isolated-env/bin/python \
   './dist/ecoflow_ble_probe-0.1.0-py3-none-any.whl[type7]'
@@ -73,6 +74,11 @@ cd /path/outside/repository
 /path/to/isolated-env/bin/ecoflow-battery-sample --help
 /path/to/isolated-env/bin/python -m ecoflow_ble.account_tool --help
 ```
+
+The default setuptools backend uses a build-only `setup.py` sdist command to
+write every tar member with uid/gid `0` and empty owner/group names, including
+PAX ownership fields. This does not depend on host account or group names.
+Archive errors still propagate; non-tar archive formats use setuptools unchanged.
 
 The wheel contains only the application package and distribution metadata.
 The sdist also includes public documentation and root build metadata; tests,

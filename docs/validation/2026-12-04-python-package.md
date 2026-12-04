@@ -34,3 +34,28 @@ its form regression without network access.
 
 This is packaging and offline behavior evidence, not a new hardware comparison.
 The main working tree's editable environment refresh is a separate landing step.
+
+## Archive ownership review follow-up
+
+Independent review of the first package build found that the sdist's file list and file
+contents were clean, but tar member headers still recorded the builder's
+username and numeric ownership. The earlier content check did not cover those
+headers. A build-only `setup.py` now supplies a setuptools sdist command that
+writes all tar members with uid/gid `0`, empty owner/group names and no PAX
+ownership fields, without host account lookups. The backend and dependency
+requirements are unchanged. The wheel's member names and bytes remain identical;
+the sdist adds only `setup.py` to its prior member list.
+
+The normal `uv build --offline` path passed artifact ownership checks for every
+logical member and physical header, including PAX control records. A source
+archive rebuilt from the resulting sdist retained anonymous ownership. Tar,
+gzip, bzip2 and xz variants, zip delegation, missing-file error propagation,
+closed handles on failure, dry-run behavior and invalid-format rejection were
+also checked. The complete suite now has 109 tests including the artifact
+regression; the independent environment passed without skips. The corrected
+sdist installed in an isolated environment and its CLI/module entry and offline
+sampler checks passed outside the repository.
+
+The three-hour BAS example in [sampling](../sampling.md) now includes the
+required device placeholder. Its exact documented arguments were parsed by the
+real CLI with an inert run function; no BLE operation was performed.
