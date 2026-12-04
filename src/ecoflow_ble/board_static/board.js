@@ -28,6 +28,7 @@
     if (element.textContent !== value) element.textContent = value;
   };
   const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
+  const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
   const number = (value, digits = 1) => isNumber(value) ? value.toFixed(digits) : UNKNOWN;
   const record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const ports = ["C1", "C2", "C3", "C4"];
@@ -108,7 +109,25 @@
     const recordingKnown = freshness === "live" && typeof snapshot.recording === "boolean";
     const recording = recordingKnown ? (snapshot.recording ? "on" : "off") : "unknown";
     document.getElementById("recording").dataset.recording = recording;
-    field("recording", `REC ${recordingKnown ? recording : UNKNOWN}`);
+    const recordingParts = [`REC ${recordingKnown ? recording : UNKNOWN}`];
+    if (recording === "on") {
+      const seconds = snapshot.recording_elapsed_seconds;
+      if (isCount(seconds)) {
+        const pad = (value) => String(value).padStart(2, "0");
+        const minutes = Math.floor(seconds / 60);
+        const clock = `${pad(minutes % 60)}:${pad(seconds % 60)}`;
+        recordingParts.push(seconds < 3600 ? clock : `${Math.floor(seconds / 3600)}:${clock}`);
+      }
+      const bytes = snapshot.recording_bytes;
+      if (isCount(bytes)) {
+        const units = ["B", "KB", "MB", "GB"];
+        let unit = 0;
+        let size = bytes;
+        while (size >= 1000 && unit < units.length - 1) { size /= 1000; unit += 1; }
+        recordingParts.push(`${unit ? size.toFixed(1).replace(/\.0$/, "") : size} ${units[unit]}`);
+      }
+    }
+    field("recording", recordingParts.join(" · "));
     const code = record(snapshot?.battery).state_code;
     // 0 was confirmed with every input/output unplugged; 1/2 match the CMS enum.
     // Never present a retained state as a current idle/charging/discharging state.

@@ -23,6 +23,7 @@ def sample(**changes):
     result = {
         "connection": "connected", "freshness": "live", "sample_age_seconds": 0.25,
         "recording": False,
+        "recording_elapsed_seconds": None, "recording_bytes": None,
         "battery": {"soc_percent": 79.5, "state_code": 2, "charge_limit_percent": 80},
         "totals": {"input_w": 60, "output_w": 30.25},
         "ports": {"C1": {"direction": "in", "watts": 60, "volts": 20, "amps": 3},
@@ -79,6 +80,51 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["Connection"], "close")
         self.assertEqual(int(headers["Content-Length"]), len(body))
         self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    async def test_recording_progress_only_exposes_nonnegative_integers_while_recording(self):
+        source = sample(recording=True, recording_elapsed_seconds=155, recording_bytes=148000)
+        source.update(recording_path="SECRET-PATH", recording_owner="SECRET-ID",
+                      diagnostics={"raw": "SECRET-RAW"})
+        async with web.serve_board(lambda: source, port=0) as port:
+            for recording in (True, False, None, 1, "true"):
+                source['recording'] = recording
+                status, _, body = await request(port)
+                self.assertEqual(status, 200)
+                result = json.loads(body)
+                self.assertEqual(result['recording_elapsed_seconds'], 155 if recording is True else None)
+                self.assertEqual(result['recording_bytes'], 148000 if recording is True else None)
+                self.assertEqual(set(result), set(sample()))
+                self.assertNotIn(b'SECRET', body)
+
+    async def test_recording_progress_rejects_wrong_types_and_supports_older_snapshots(self):
+        source = sample(recording=True)
+        async with web.serve_board(lambda: source, port=0) as port:
+            for key in ('recording_elapsed_seconds', 'recording_bytes'):
+                for value in (True, False, -1, 1.0, 'SECRET', {'path': 'SECRET'}, [],
+                              float('nan'), float('inf'), 10**400, None, 0, 155):
+                    with self.subTest(key=key, value=type(value).__name__):
+                        source[key] = value
+                        status, _, body = await request(port)
+                        self.assertEqual(status, 200)
+                        expected = value if type(value) is int and value in (0, 155) else None
+                        self.assertEqual(json.loads(body)[key], expected)
+                        self.assertNotIn(b'SECRET', body)
+                del source[key]
+            status, _, body = await request(port)
+            self.assertEqual(status, 200)
+            self.assertIsNone(json.loads(body)['recording_elapsed_seconds'])
+            self.assertIsNone(json.loads(body)['recording_bytes'])
+
+    async def test_recording_progress_is_independent_of_telemetry_freshness(self):
+        source = sample(recording=True, recording_elapsed_seconds=12, recording_bytes=456)
+        async with web.serve_board(lambda: source, port=0) as port:
+            for freshness in ('live', 'stale', 'waiting', 'offline'):
+                source['freshness'] = freshness
+                _, _, body = await request(port)
+                result = json.loads(body)
+                self.assertEqual(result['recording_elapsed_seconds'], 12)
+                self.assertEqual(result['recording_bytes'], 456)
+                self.assertEqual(result['freshness'], freshness)
 
     async def test_simultaneous_browsers_get_independent_current_snapshots_on_callers_loop(self):
         loop = asyncio.get_running_loop()

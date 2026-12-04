@@ -9,10 +9,19 @@ pinned checkout at `captures/ha-ef-ble`. `--check` validates them offline;
 `--demo` uses synthetic data only, with `--once` for scripted single-frame output.
 
 After authentication, `q`, independent Esc or Ctrl-C stops and disconnects.
-Arrow-key escape sequences do not quit. `r` starts or stops recording; keyboard
+Arrow-key escape sequences do not quit. `r` starts or stops recording; `d`
+switches between the normal board and **Stats for nerds**. Only plain lowercase
+keys trigger these controls; Alt/arrow sequences do not. Keyboard
 handling never runs during the hidden identity prompt, in headless mode, or
 when stdin/stdout is redirected. The interactive demo also supports `r`, but
 its files contain **synthetic** candidates, not hardware evidence.
+
+The terminal-only debug view shows received-frame count, recent five-second
+rate, parse failures, unknown routes/lengths/counts and unknown protobuf field
+numbers/wire types/lengths/counts/last-seen ages. Upstream names are candidates,
+not verified meanings; unknown values are never shown. Lists are bounded and
+show how many entries are hidden. Capacity overflow reports omitted statistics;
+`>=` marks a rate lower bound until dropped samples leave the rate window.
 
 The Live dot has two brightness levels, each lasting two seconds by default.
 `--live-step-seconds 1` changes only that dwell time. Refresh and the REC dot's
@@ -55,7 +64,7 @@ instruction and exits before prompting for an ID, saving it or starting BLE.
 Identity setup now finishes before discovery; the original session preparation
 callback is idempotent. The loopback port is exclusively reserved first, so an occupied port does not
 launch setup. The same socket becomes the HTTP server after synchronous
-identity preparation succeeds. Initial `--output` recording must then open
+identity preparation succeeds. Initial `--record` or `--output` recording must then open
 successfully before the usable URL is published or BLE starts. An existing
 output file is preserved; recording failure releases HTTP without publishing
 a URL. The reservation closes on setup failure/cancellation, and a failed bind
@@ -64,23 +73,44 @@ Keychain or launch the browser/account flow.
 
 ## Private JSONL recordings
 
-Recording starts off unless `--output captures/NEW.jsonl` is supplied. That
-argument is used **only for the first automatic recording**. Each later `r`
+Recording starts off unless `--record` or `--output captures/NEW.jsonl` is
+supplied. `--record` starts a default UTC-named file; `--output` also starts
+recording and chooses **only the first automatic recording's destination**.
+Using both still opens one file. Each later `r`
 start creates a new `captures/board-YYYYMMDDTHHMMSS.ffffffZ.jsonl`, with a UTC
 timestamp. Files are exclusively created: an existing file is never overwritten
 or reopened. `captures/` is mode `0700`; new files are `0600` (or stricter).
 
-Each line is one allowlisted authenticated `soc_candidate`, `power_candidate`
-or `battery_candidate` event, with `schema`, UTC `timestamp_utc`, monotonic
-`elapsed_s`, sequence and the existing candidate metadata/readings. Missing
-fields stay missing. Account IDs, keys, raw traffic and whole decrypted packets
-are excluded; telemetry meanings remain unverified. Values are flushed per
-event. Stopping, quitting, disconnecting or failing closes the file.
+Each line is one allowlisted authenticated `soc_candidate`, `power_candidate`,
+`battery_candidate` or reviewed `board_diagnostic` event, with `schema`, UTC
+`timestamp_utc`, monotonic `elapsed_s` and sequence. Candidate events retain
+their existing metadata/readings; missing fields stay missing.
+
+Diagnostic records retain the original protobuf tag/value encodings only for
+reviewed scalar fields: SOC, total power, battery state/limits and port
+power/voltage/current. Nested scalars include their parent field number.
+Unknown fields retain only field number, wire type, byte length and optional
+parent number, with no value. These records are **partially reparseable**:
+reviewed scalars can reconstruct a trimmed protobuf message, but frame headers,
+unknown values and original nested-container encodings are omitted. They are
+not a complete raw capture. Unknown routes and invalid frames contribute only
+to bounded statistics, not recordings. Authentication exchanges, account IDs,
+identity fields (including serial-number values), keys and whole decrypted
+packets are excluded. Telemetry meanings remain candidate/unverified. Values
+are flushed per event. Stopping, quitting, disconnecting or failing closes the file.
 
 REC turns on only after a file opens successfully, and turns off immediately
 on stop or a write failure. An `r` open/close failure stays on the status line
 as a safe message; another explicit `r` may retry. Write failures stop the board
-after connection cleanup. A failed initial `--output` exits with a safe error.
+after connection cleanup. A failed initial `--record`/`--output` exits with a safe error.
+
+While recording, both UIs append the current file's elapsed time and UTF-8
+bytes written to REC, for example `REC on · 02:35 · 148 KB`. Time uses `MM:SS`
+or `H:MM:SS`; byte units are decimal B/KB/MB/GB. A new file resets both counters;
+stop or failure removes them. The browser uses the same polled counters rather
+than advancing its own recording clock, and omits unavailable counters from
+older responses. Paths and recording identities are never displayed or sent
+over HTTP.
 
 Find the newest default recording from the repository root:
 
@@ -131,7 +161,12 @@ are unavailable. HTTP is read-only: no device writes or recording controls.
 Values remain candidate/unverified, with missing, stale or disconnected data
 blank. The page's REC reads the current shared recording state on every poll;
 TUI `r` changes appear in the browser. In `--web-only`, recording is off unless
-`--output captures/NEW.jsonl` starts it automatically, and runs until exit.
+`--record` or `--output captures/NEW.jsonl` starts it automatically, and runs
+until exit. The HTTP snapshot adds only `recording_elapsed_seconds` and
+`recording_bytes` for progress: nonnegative integers while the recorder owns
+an active file, otherwise `null`. No diagnostic records, paths or identities
+are exposed. The page keeps its existing freshness rule: stale/offline data
+shows `REC —` and hides the counters, even if the server is still recording.
 `--live-step-seconds` controls the two Live brightness dwell times in both UIs;
 it does not change polling or REC timing. No daemon, IPC or separate collector
 is installed.
@@ -182,7 +217,7 @@ See the [official Serve command reference](https://tailscale.com/docs/reference/
   A stopped HTTP process cannot deliver fresh state; restart explicitly after
   diagnosing the connection. There is no automatic BLE reconnect.
 - **REC is off.** Start it with `r` in an interactive TUI, or supply a new
-  `--output` file at launch. A browser cannot toggle recording. Live and REC
+  `--output` file or `--record` at launch. A browser cannot toggle recording. Live and REC
   indicators describe different things.
 - **I want an offline demo.** Use `uv run ecoflow-board --demo`.
   The production web CLI deliberately rejects demo mode and demo URL queries.

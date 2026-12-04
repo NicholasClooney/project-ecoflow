@@ -77,6 +77,9 @@ def _public_snapshot(value):
         "freshness": freshness,
         "sample_age_seconds": age,
         "recording": source.get("recording") if type(source.get("recording")) is bool else None,
+        **{key: (_number(source.get(key), minimum=0)
+                 if source.get("recording") is True and type(source.get(key)) is int else None)
+           for key in ("recording_elapsed_seconds", "recording_bytes")},
         "battery": {
             "soc_percent": _number(battery.get("soc_percent"), minimum=0, maximum=100),
             "state_code": state if type(state) is int and 0 <= state <= 0xFFFFFFFF else None,
