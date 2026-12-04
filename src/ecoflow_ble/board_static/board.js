@@ -40,6 +40,19 @@
     document.getElementById("ports").append(element);
   }
 
+  function hasTelemetry(data) {
+    const battery = record(data.battery);
+    const percent = (value) => isNumber(value) && value >= 0 && value <= 100;
+    if (percent(battery.soc_percent) || percent(battery.charge_limit_percent)) return true;
+    if (Number.isInteger(battery.state_code) && battery.state_code >= 0 && battery.state_code <= 0xFFFFFFFF) return true;
+    const totals = record(data.totals);
+    if (isNumber(totals.input_w) || isNumber(totals.output_w)) return true;
+    return ports.some((port) => {
+      const value = record(record(data.ports)[port]);
+      return [value.watts, value.volts, value.amps].some(isNumber);
+    });
+  }
+
   function renderValues(data) {
     const battery = record(data.battery);
     const totals = record(data.totals);
@@ -67,7 +80,7 @@
     if (!Object.hasOwn(labels, freshness)) freshness = "stale";
     const reportedAge = snapshot?.sample_age_seconds;
     const age = isNumber(reportedAge) && reportedAge >= 0 ? reportedAge + requestElapsedSeconds + elapsed / 1000 : null;
-    if (freshness === "live" && (snapshot.connection !== "connected" || age === null || age > SAMPLE_STALE_SECONDS)) freshness = "stale";
+    if (freshness === "live" && (snapshot.connection !== "connected" || age === null || age > SAMPLE_STALE_SECONDS || !hasTelemetry(snapshot))) freshness = "stale";
     if (transportError || (receivedAt && elapsed > SILENCE_MS)) freshness = "stale";
     board.dataset.freshness = freshness;
     const status = transportError ? "Disconnected" : freshness === "stale" && age !== null ? `Stale · ${Math.floor(age)}s` : labels[freshness];
@@ -75,7 +88,7 @@
     field("notice", transportError || messages[freshness]);
     document.getElementById("sample-age-row").hidden = freshness === "live";
     field("sample-age", age === null || freshness === "live" ? UNKNOWN : `${Math.floor(age)} 秒`);
-    const recordingKnown = snapshot?.connection === "connected" && snapshot.freshness !== "waiting" && age !== null && !transportError && elapsed <= SILENCE_MS && typeof snapshot.recording === "boolean";
+    const recordingKnown = freshness === "live" && typeof snapshot.recording === "boolean";
     const recording = recordingKnown ? (snapshot.recording ? "on" : "off") : "unknown";
     document.getElementById("recording").dataset.recording = recording;
     field("recording", `REC ${recordingKnown ? recording : UNKNOWN}`);
