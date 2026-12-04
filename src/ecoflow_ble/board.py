@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import math
 import os
 import re
 import shutil
@@ -11,7 +12,9 @@ import signal
 import sys
 import textwrap
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
+from datetime import datetime
 from types import SimpleNamespace
 
 from ecoflow_ble.capture import positive_seconds, private_sample_paths
@@ -159,23 +162,102 @@ class Terminal:
 
 
 def candidate_event(event, data):
-    """Persist only existing candidate fields; never raw traffic or identifiers."""
+    """Rebuild typed parser candidates; never copy arbitrary producer values."""
+    from ecoflow_ble.display import BATTERY_FIELDS, PORT_FIELDS, PORT_VALUES, TOTAL_FIELDS
+
+    def number(value, low, high, *, integer=False):
+        return (type(value) in ((int,) if integer else (int, float))
+                and low <= value <= high and math.isfinite(value))
+
+    def timestamp(value):
+        if type(value) is not str:
+            return False
+        if value == "DEMO":
+            return True
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value):
+            return False
+        try:
+            datetime.fromisoformat(value)
+            return True
+        except ValueError:
+            return False
+
     if (event not in {"soc_candidate", "power_candidate", "battery_candidate"}
-            or data.get("authenticated") is not True):
+            or not isinstance(data, Mapping) or data.get("authenticated") is not True):
         return None
-    allowed = {"frame_timestamp_utc", "frame_sequence", "device_sequence", "field", "value", "unit",
-               "status", "verified", "app_verified", "authenticated", "evidence_model", "evidence_schema",
-               "field_number", "wire_type", "p511_mapping", "value_encoding", "interpretation"}
-    candidate = {key: value for key, value in data.items() if key in allowed}
-    if "readings" in data:
-        from ecoflow_ble.display import BATTERY_FIELDS, PORT_VALUES, TOTAL_FIELDS
-        names = set(TOTAL_FIELDS.values()) | {value[0] for value in PORT_VALUES.values()}
-        names |= {value[0] for value in BATTERY_FIELDS.values()}
-        reading_keys = {"field", "field_number", "value", "unit", "port", "subfield_number", "value_type", "wire_type"}
-        candidate["readings"] = [{key: value for key, value in item.items() if key in reading_keys}
-                                 for item in data["readings"] if item.get("field") in names]
-        if "presence" in data:
-            candidate["presence"] = {name: data["presence"].get(name) is True for name, _ in BATTERY_FIELDS.values()}
+    fixed = dict(field="cms_batt_soc", unit="percent", status="candidate",
+                 verified=False, app_verified=False, authenticated=True,
+                 evidence_model="P521", evidence_schema="dev_apl_comm.DisplayPropertyUpload",
+                 field_number=262, wire_type=5, p511_mapping="unverified",
+                 value_encoding="signed_raw_float32",
+                 interpretation="raw; units, signs and state enums unverified")
+    candidate = {}
+    for key, expected in fixed.items():
+        if key in data:
+            value = data[key]
+            if type(value) is not type(expected) or value != expected:
+                return None
+            candidate[key] = value
+    for key, maximum in (("frame_sequence", (1 << 64) - 1), ("device_sequence", 0xFFFFFFFF)):
+        if key in data:
+            if not number(data[key], 0, maximum, integer=True):
+                return None
+            candidate[key] = data[key]
+    if "frame_timestamp_utc" in data:
+        if not timestamp(data["frame_timestamp_utc"]):
+            return None
+        candidate["frame_timestamp_utc"] = data["frame_timestamp_utc"]
+    if event == "soc_candidate":
+        if not number(data.get("value"), 0, 100) or "readings" in data or "presence" in data:
+            return None
+        candidate["value"] = data["value"]
+        return candidate
+    if "value" in data or type(data.get("readings")) is not list or len(data["readings"]) > 20:
+        return None
+    candidate["readings"] = []
+    battery = {name: (field, kind) for field, (name, kind) in BATTERY_FIELDS.items()}
+    totals = {name: field for field, name in TOTAL_FIELDS.items()}
+    ports = {port: field for field, port in PORT_FIELDS.items()}
+    port_values = {name: (field, unit) for field, (name, unit) in PORT_VALUES.items()}
+    for item in data["readings"]:
+        if not isinstance(item, Mapping) or type(item.get("field")) is not str:
+            return None
+        name = item["field"]
+        if event == "battery_candidate" and name in battery:
+            field, kind = battery[name]
+            expected = dict(field=name, field_number=field, value_type=kind,
+                            wire_type=0 if kind == "uint32" else 5)
+        elif event == "power_candidate" and name in totals:
+            kind = "float32"
+            expected = dict(field=name, field_number=totals[name], unit="W")
+        elif event == "power_candidate" and name in port_values:
+            port = item.get("port")
+            if type(port) is not str or port not in ports:
+                return None
+            subfield, unit = port_values[name]
+            kind = "float32"
+            expected = dict(field=name, field_number=ports[port], port=port,
+                            subfield_number=subfield, unit=unit)
+        else:
+            # Preserve the existing unknown-field skip, copying nothing from it.
+            continue
+        low, high = (0, 0xFFFFFFFF) if kind == "uint32" else (-3.4028234663852886e38, 3.4028234663852886e38)
+        if not number(item.get("value"), low, high, integer=kind == "uint32"):
+            return None
+        reading = {"value": item["value"]}
+        for key in {"field", "field_number", "unit", "port", "subfield_number", "value_type", "wire_type"}:
+            if key in item:
+                if key not in expected or type(item[key]) is not type(expected[key]) or item[key] != expected[key]:
+                    return None
+                reading[key] = item[key]
+        candidate["readings"].append(reading)
+    if "presence" in data:
+        presence = data["presence"]
+        if event != "battery_candidate" or not isinstance(presence, Mapping):
+            return None
+        if any(type(presence[name]) is not bool for name in battery if name in presence):
+            return None
+        candidate["presence"] = {name: presence.get(name, False) for name in battery}
     return candidate
 
 
