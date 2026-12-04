@@ -17,25 +17,35 @@ def advertisement(device, data):
             "name_hint_only": name.upper().startswith("EF-") or "ECOFLOW" in name.upper() or "RAPID" in name.upper()}
 
 
-async def run(args, log):
-    from bleak import BleakScanner
-
+async def scan_session(args, log, *, open_scanner, scan_timeout, output):
     seen = {}
     log.emit("session_start", mode="scan", duration_s=args.seconds, service_filter=args.service_uuid)
-    async with BleakScanner(service_uuids=args.service_uuid or None) as scanner:
+    async with open_scanner(service_uuids=args.service_uuid or None) as scanner:
+        deadline = scan_timeout(args.seconds)
         try:
-            async with asyncio.timeout(args.seconds):
+            async with deadline:
                 async for device, data in scanner.advertisement_data():
                     fields = advertisement(device, data)
                     log.emit("advertisement", **fields)
                     # A later scan response may supply a name missing in the first packet.
                     if seen.get(device.address) != fields["name"]:
-                        print(json.dumps(fields, sort_keys=True), flush=True)
+                        selection = {key: fields[key] for key in ("device_id", "name", "rssi_dbm")}
+                        output(json.dumps(selection, sort_keys=True))
                     seen[device.address] = fields["name"]
         except TimeoutError:
-            pass
+            if not deadline.expired():
+                raise
+        if not deadline.expired():
+            raise ConnectionError("Advertisement stream ended before the scan deadline")
     log.emit("session_end", status="scan_only", unique_devices=len(seen))
     return 0
+
+
+async def run(args, log):
+    from bleak import BleakScanner
+
+    return await scan_session(args, log, open_scanner=BleakScanner,
+                              scan_timeout=asyncio.timeout, output=lambda line: print(line, flush=True))
 
 
 def main():

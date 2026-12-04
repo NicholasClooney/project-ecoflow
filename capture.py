@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,8 +32,10 @@ class Capture:
         self.file = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.file = self.path.open("x", encoding="utf-8")
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Exclusive create and private permissions in one syscall, not chmod later.
+        self.file = open(self.path, "x", encoding="utf-8",
+                         opener=lambda path, flags: os.open(path, flags, 0o600))
         return self
 
     def emit(self, kind, **fields):

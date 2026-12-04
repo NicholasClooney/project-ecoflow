@@ -50,11 +50,23 @@ active scanning mode (macOS does not support passive scanning).
 
 `scan.py --service-uuid UUID` is a repeatable optional filter. macOS 12.0–12.2
 requires a service filter unless packaged with `py2app`; modern macOS does not.
+`probe.py` rescans to resolve the selected device; pass the same repeatable
+`--service-uuid UUID` option to it on those older versions. Both commands forward
+the filter to Bleak. Filtering can hide devices that do not advertise the chosen
+service; no service filter has been verified for this RAPID Pro. These older
+macOS versions have not been tested by this project.
 The intended M4 Max host uses modern macOS. An empty scan is not proof that the
 device lacks BLE. Recheck power, proximity, permissions and advertising state.
 
-If `telemetry_profile` is `bluetooth-battery-service`, explicitly opt into
-standard, read-only SOC polling:
+If `telemetry_profile` is `bluetooth-battery-service`, standard, read-only SOC
+polling is available with an explicit opt-in.
+
+The GATT `read` property does not prove that a value is accessible without
+pairing. Reading BAS can cause CoreBluetooth to display a **system pairing
+request**, despite this program never calling `pair()`. If that appears, cancel
+the pairing request and stop this run with Ctrl-C; do not approve it as part of
+this probe. If even triggering a prompt is outside the authorized scope, do not
+run BAS capture until this exact device is known to allow unpaired reads.
 
 ```sh
 uv run python probe.py --device 'UUID-FROM-THIS-MAC' \
@@ -69,8 +81,12 @@ There is deliberately no arbitrary write, authentication payload or force flag.
 
 Each new JSONL file includes UTC timestamps, a monotonic elapsed time and ordered
 sequence numbers. Raw bytes are hex encoded and flushed before decoding; a bad
-frame stays available as evidence. Existing files are refused. `captures/` is
-Git-ignored and may contain identifiers; review before sharing.
+frame stays available as evidence. Existing files are refused. New captures are
+atomically created with private `0600` permissions (or stricter under the user's
+umask), including when a custom path is in a shared directory. Scan stdout
+contains only device UUID, name and RSSI for selection; raw manufacturer/service
+payloads stay in the capture. `captures/` is Git-ignored and may contain
+identifiers; review before sharing.
 
 Events include `session_start`, `advertisement`, `gatt`, `protocol`, `raw`,
 `telemetry`, `decode_error`, `error`, and `session_end`. A scan-only or GATT-only
@@ -114,7 +130,9 @@ uv run python probe.py --help
 
 Tests inject reads and clocks; no Bluetooth radio or official App is used.
 They cover protocol refusal, standard SOC polling, invalid frames, disconnects,
-read timeouts, raw-data preservation, offline decoding and file protection.
+read timeouts, raw-data preservation, offline decoding, private exclusive file
+creation, payload-free scan stdout, scan deadline vs internal errors, and
+connection cleanup failures in both GATT-only and BAS sessions.
 They do not count as hardware tests.
 
 At the initial development checkpoint, 12 offline tests passed with Python
