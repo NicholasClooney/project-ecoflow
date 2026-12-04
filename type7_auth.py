@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 from capture import Capture, default_path, positive_seconds, private_sample_paths, utc_now
 from discovery import phase
-from display import PORT_FIELDS, TOTAL_FIELDS, candidate_power
+from display import BATTERY_FIELDS, PORT_FIELDS, TOTAL_FIELDS, candidate_battery, candidate_power
 from soc import candidate_soc
 from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run, run_discovery
 from upstream import UPSTREAM_COMMIT, load_session_primitives
@@ -121,7 +121,8 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
             return
         value = candidate_soc(raw, codecs)
         readings = candidate_power(raw, codecs)
-        if value is None and readings is None:
+        battery = candidate_battery(raw, codecs)
+        if value is None and readings is None and battery is None:
             return
         # A shared timestamp/ordinal joins SOC and power from this frame only;
         # it is local observation time, not a device clock or App timestamp.
@@ -139,6 +140,13 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                  evidence_model="P521", p511_mapping="unverified",
                  value_encoding="signed_raw_float32", **frame)
             power_candidates += 1
+        if battery is not None:
+            present = {item["field_number"] for item in battery}
+            emit("battery_candidate", readings=battery,
+                 presence={name: number in present for number, (name, _) in BATTERY_FIELDS.items()},
+                 status="candidate", verified=False, app_verified=False, authenticated=True,
+                 evidence_schema="dev_apl_comm.DisplayPropertyUpload", p511_mapping="unverified",
+                 interpretation="raw; units, signs and state enums unverified", **frame)
 
     def observe(raw, packet):
         record_candidates(raw)
@@ -330,6 +338,13 @@ def main(*, sample=False):
                         for item in fields["readings"])
                     print(f"{fields['frame_timestamp_utc']} frame={fields['frame_sequence']} "
                           f"P521 candidate/unverified {values}", flush=True)
+                elif event == "battery_candidate":
+                    present = {item["field"]: item["value"] for item in fields["readings"]}
+                    values = " ".join(
+                        f"{name}={present[name]!r}" if name in present else f"{name}=absent"
+                        for name, _ in BATTERY_FIELDS.values())
+                    print(f"{fields['frame_timestamp_utc']} frame={fields['frame_sequence']} "
+                          f"battery candidate/unverified raw {values}", flush=True)
                 return row
             recorder = SimpleNamespace(emit=emit)
             print(f"Private evidence: {path}", file=sys.stderr)

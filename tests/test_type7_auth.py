@@ -22,7 +22,7 @@ from type7_auth import encrypted_session, private_user_id, session_exchange, str
 from upstream import load_codecs, load_session_primitives
 from test_type7 import advertisement_record, unexpected, wire
 from test_soc import display_frame, soc_field
-from fixtures.display import message, numeric
+from fixtures.display import message, numeric, varint
 
 
 class IdentityInputTests(unittest.TestCase):
@@ -187,6 +187,29 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                                        emit=f.emit, generate=f.generate,
                                        user_id=f.user_id if authenticate else None, listen_seconds=0,
                                        now=lambda: "2026-12-04T16:00:00.123Z")
+
+    async def test_battery_is_authenticated_typed_timestamped_and_never_carried_forward(self):
+        for authenticate in [False, True]:
+            f = self.fixture()
+            raw = display_frame(f.codecs, numeric(158, -12.5) + varint(282 << 3) + b"\x00")
+            ciphertext = await f.encrypt_raw(raw)
+            f.hooks.before_status = ciphertext
+            f.hooks.before_auth = ciphertext
+            f.hooks.auth_chunks = [ciphertext, await f.encrypt_raw(display_frame(f.codecs, numeric(3, 1)))]
+            await self.operation(f, authenticate=authenticate)
+            rows = [row for row in f.records if row["event"] == "battery_candidate"]
+            if not authenticate:
+                self.assertEqual(rows, [])
+                continue
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([item["value"] for item in rows[0]["readings"]], [-12.5, 0])
+            self.assertEqual(rows[0]["presence"], dict(pow_get_bms=True, bms_chg_dsg_state=False,
+                                                     cms_chg_dsg_state=True, cms_max_chg_soc=False))
+            self.assertEqual(rows[1]["readings"], [])
+            self.assertFalse(any(rows[1]["presence"].values()))
+            self.assertEqual([row["frame_sequence"] for row in rows], [0, 1])
+            self.assertEqual(rows[0]["frame_timestamp_utc"], "2026-12-04T16:00:00.123Z")
+            self.assertTrue(all(row["authenticated"] and not row["verified"] for row in rows))
 
     async def test_each_handshake_gets_a_fresh_budget_and_sampling_gets_its_full_window(self):
         f = self.fixture()

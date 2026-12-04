@@ -1,6 +1,6 @@
 """Strict P521 DisplayPropertyUpload candidates; P511 meanings are unverified.
 
-Only allowlisted finite float32 values leave this module. No abs(), scaling,
+Only allowlisted finite float32 and uint32 values leave this module. No abs(), scaling,
 rounding, physical-port assignment or direction inference is applied.
 """
 
@@ -11,6 +11,10 @@ DISPLAY_ROUTE = bytes([0x02, 0x21, 0x01, 0x00, 0xFE, 0x15])
 TOTAL_FIELDS = {3: "pow_in_sum_w", 4: "pow_out_sum_w"}
 PORT_FIELDS = {852: "C1", 856: "C2", 853: "C3", 854: "C4", 855: "A1", 857: "Pogo"}
 PORT_VALUES = {1: ("usb_pow", "W"), 2: ("usb_vol", "V"), 3: ("usb_amp", "A")}
+BATTERY_FIELDS = {158: ("pow_get_bms", "float32"),
+                  281: ("bms_chg_dsg_state", "uint32"),
+                  282: ("cms_chg_dsg_state", "uint32"),
+                  270: ("cms_max_chg_soc", "uint32")}
 
 
 def _varint(data, pos):
@@ -75,8 +79,8 @@ def _float32(data, wire_type):
     return value
 
 
-def candidate_power(raw, codecs):
-    """Return one frame's present power/port readings, or None.
+def _candidate_readings(raw, codecs):
+    """Return one valid frame's present readings, or None if invalid.
 
     Reject the whole power candidate on duplicate/invalid allowlisted fields,
     including SOC. Unknown fields are only boundary-checked and skipped. Absent
@@ -89,7 +93,8 @@ def candidate_power(raw, codecs):
     readings, seen = [], set()
     try:
         for field, wire_type, data in wire_fields(payload):
-            if field not in TOTAL_FIELDS and field not in PORT_FIELDS and field != 262:
+            if (field not in TOTAL_FIELDS and field not in PORT_FIELDS
+                    and field not in BATTERY_FIELDS and field != 262):
                 continue
             if field in seen:
                 raise ValueError("Duplicate allowlisted field")
@@ -97,6 +102,18 @@ def candidate_power(raw, codecs):
             if field == 262:
                 if not 0 <= _float32(data, wire_type) <= 100:
                     raise ValueError("Out-of-range SOC")
+            elif field in BATTERY_FIELDS:
+                name, value_type = BATTERY_FIELDS[field]
+                if value_type == "float32":
+                    value = _float32(data, wire_type)
+                else:
+                    if wire_type != 0:
+                        raise ValueError("Changed uint32 wire type")
+                    value, _ = _varint(data, 0)
+                    if value > 0xFFFFFFFF:
+                        raise ValueError("Out-of-range uint32")
+                readings.append(dict(field=name, field_number=field, value=value,
+                                     value_type=value_type, wire_type=wire_type))
             elif field in TOTAL_FIELDS:
                 readings.append(dict(field=TOTAL_FIELDS[field], field_number=field,
                                      value=_float32(data, wire_type), unit="W"))
@@ -115,4 +132,24 @@ def candidate_power(raw, codecs):
                                          subfield_number=subfield, value=_float32(subdata, subwire), unit=unit))
     except (ValueError, struct.error):
         return None
-    return readings or None
+    return readings
+
+
+def candidate_power(raw, codecs):
+    """Present totals/ports only; absent readings never become zero."""
+    readings = _candidate_readings(raw, codecs)
+    if readings is None:
+        return None
+    return [item for item in readings if item["field_number"] not in BATTERY_FIELDS] or None
+
+
+def candidate_battery(raw, codecs):
+    """Raw battery fields; [] means valid Display with all four fields absent.
+
+    None means invalid/unrecognized frame. Types follow the generic schema;
+    P511 units, signs and state enums remain unverified.
+    """
+    readings = _candidate_readings(raw, codecs)
+    if readings is None:
+        return None
+    return [item for item in readings if item["field_number"] in BATTERY_FIELDS]
