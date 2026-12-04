@@ -55,6 +55,11 @@ async def request(port, path="/api/snapshot", *, raw=None):
 
 
 class BoardWebTests(unittest.IsolatedAsyncioTestCase):
+    def assert_empty_telemetry(self, value):
+        self.assertEqual(value["battery"], dict.fromkeys(sample()["battery"]))
+        self.assertEqual(value["totals"], dict.fromkeys(sample()["totals"]))
+        self.assertEqual(value["ports"], {p: dict.fromkeys(sample()["ports"][p]) for p in sample()["ports"]})
+
     async def test_browser_receives_only_display_fields_without_mutating_snapshot(self):
         snapshot = sample()
         snapshot.update(device_id="SECRET-ID", serial="SECRET-SERIAL", raw="SECRET-RAW")
@@ -100,6 +105,7 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(v is None for v in value["totals"].values()))
                 self.assertTrue(all(v is None for p in value["ports"].values() for v in p.values()))
                 self.assertEqual(value["sample_age_seconds"], 0.25)
+                self.assertEqual(value["freshness"], freshness if freshness in ("stale", "waiting", "offline") else None)
                 self.assertNotIn(b"SECRET", body)
 
     async def test_only_connected_state_can_publish_live_telemetry(self):
@@ -108,9 +114,51 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                 async with web.serve_board(lambda: sample(connection=connection), port=0) as port:
                     _, _, body = await request(port)
                 value = json.loads(body)
-                self.assertIsNone(value["battery"]["soc_percent"])
+                self.assertEqual(value["freshness"], "offline")
+                self.assert_empty_telemetry(value)
                 self.assertNotIn(b"SECRET", body)
                 self.assertEqual(value["connection"], connection if connection in ("connecting", "disconnected") else None)
+
+    async def test_live_snapshot_without_connection_is_offline_with_empty_telemetry(self):
+        source = sample()
+        del source["connection"]
+        async with web.serve_board(lambda: source, port=0) as port:
+            status, _, body = await request(port)
+        value = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertIsNone(value["connection"])
+        self.assertEqual(value["freshness"], "offline")
+        self.assert_empty_telemetry(value)
+
+    async def test_live_snapshot_requires_valid_age_and_expires_after_five_seconds(self):
+        missing = object()
+        cases = [(missing, "waiting"), (None, "waiting"), (-1, "waiting"),
+                 (True, "waiting"), ("0.25", "waiting"), ({}, "waiting"),
+                 (float("nan"), "waiting"), (float("inf"), "waiting"),
+                 (5.000001, "stale"), (7, "stale")]
+        for age, expected in cases:
+            with self.subTest(age=age):
+                source = sample(sample_age_seconds=age)
+                if age is missing:
+                    del source["sample_age_seconds"]
+                async with web.serve_board(lambda: source, port=0) as port:
+                    status, _, body = await request(port)
+                value = json.loads(body)
+                self.assertEqual(status, 200)
+                self.assertEqual(value["connection"], "connected")
+                self.assertEqual(value["freshness"], expected)
+                self.assertEqual(value["sample_age_seconds"], age if expected == "stale" else None)
+                self.assert_empty_telemetry(value)
+
+    async def test_fresh_samples_include_five_second_boundary_and_preserve_real_state_zero(self):
+        for age in (0, 0.25, 4.999999, 5):
+            with self.subTest(age=age):
+                source = sample(sample_age_seconds=age)
+                source["battery"]["state_code"] = 0
+                async with web.serve_board(lambda: source, port=0) as port:
+                    status, _, body = await request(port)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body), source)
 
     async def test_missing_and_malformed_containers_have_complete_null_shape(self):
         for source in (None, [], "SECRET", {}, sample(battery=[], totals=None, ports="SECRET")):
@@ -128,7 +176,7 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
     async def test_values_cannot_smuggle_strings_booleans_nonfinite_numbers_or_nested_data(self):
         for bad in (True, "SECRET", {"raw": "SECRET"}, [5], float("nan"), float("inf"), 10**400):
             with self.subTest(bad=type(bad).__name__):
-                source = sample(sample_age_seconds=bad, recording=bad,
+                source = sample(recording=bad,
                                 battery=dict.fromkeys(sample()["battery"], bad),
                                 totals=dict.fromkeys(sample()["totals"], bad),
                                 ports={"C1": dict.fromkeys(sample()["ports"]["C1"], bad)})
@@ -136,7 +184,7 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                     status, _, body = await request(port)
                 self.assertEqual(status, 200)
                 value = json.loads(body)
-                self.assertIsNone(value["sample_age_seconds"])
+                self.assertEqual(value["freshness"], "live")
                 self.assertEqual(value["recording"], True if bad is True else None)
                 self.assertTrue(all(v is None for v in value["battery"].values()))
                 self.assertTrue(all(v is None for v in value["totals"].values()))

@@ -16,6 +16,8 @@ from importlib import resources
 _HEADER_LIMIT = 8192
 _REQUEST_SECONDS = 5
 _CLIENT_LIMIT = 32
+# Match M4's inclusive five-second freshness window without importing its state.
+_STALE_AFTER_SECONDS = 5.0
 _PORTS = ("C1", "C2", "C3", "C4")
 _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -56,7 +58,15 @@ def _public_snapshot(value):
     source = _mapping(value)
     connection = _enum(source.get("connection"), ("connected", "connecting", "disconnected"))
     freshness = _enum(source.get("freshness"), ("live", "stale", "waiting", "offline"))
-    live = connection == "connected" and freshness == "live"
+    age = _number(source.get("sample_age_seconds"), minimum=0)
+    if freshness == "live":
+        if connection != "connected":
+            freshness = "offline"
+        elif age is None:
+            freshness = "waiting"
+        elif age > _STALE_AFTER_SECONDS:
+            freshness = "stale"
+    live = freshness == "live"
     battery = _mapping(source.get("battery")) if live else {}
     totals = _mapping(source.get("totals")) if live else {}
     ports = _mapping(source.get("ports")) if live else {}
@@ -64,7 +74,7 @@ def _public_snapshot(value):
     return {
         "connection": connection,
         "freshness": freshness,
-        "sample_age_seconds": _number(source.get("sample_age_seconds"), minimum=0),
+        "sample_age_seconds": age,
         "recording": source.get("recording") if type(source.get("recording")) is bool else None,
         "battery": {
             "soc_percent": _number(battery.get("soc_percent"), minimum=0, maximum=100),
