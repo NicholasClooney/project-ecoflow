@@ -1,0 +1,207 @@
+"""Pure, standard-library state and rendering for the receive-only board.
+
+Only authenticated candidate events populate the display. Each displayed field
+expires independently after five seconds; absent fields do not refresh it. Port
+power uses the observed P511 sign convention: positive IN, negative OUT. Battery
+state is the reported CMS enum, never inferred from net power or the charge limit.
+"""
+
+import math
+from collections.abc import Mapping
+from typing import NamedTuple
+
+
+STALE_AFTER_SECONDS = 5.0
+_PORTS = ("C1", "C2", "C3", "C4")
+_TOTALS = ("pow_in_sum_w", "pow_out_sum_w")
+_PORT_FIELDS = ("usb_pow", "usb_vol", "usb_amp")
+_BATTERY_FIELDS = ("cms_chg_dsg_state", "cms_max_chg_soc")
+_COLORS = {"in": "36", "out": "38;5;214", "good": "32", "dim": "2"}
+
+
+class _Sample(NamedTuple):
+    value: int | float
+    received_at: float
+    generation: int
+
+
+def _finite(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+class BoardState:
+    """Keep only display fields, their monotonic receipt times and connection state.
+
+    Call set_connection explicitly; telemetry never authenticates a connection.
+    Reconnecting cannot revive readings from a previous connection. The caller
+    supplies monotonic seconds to both observe and render_board (no wall clock).
+    """
+
+    def __init__(self):
+        self.connection = "disconnected"
+        self.last_sample_at = None
+        self._samples = {}
+        self._generation = 0
+
+    def set_connection(self, status: str):
+        if (not isinstance(status, str) or not status or len(status) > 32
+                or any(ch not in "abcdefghijklmnopqrstuvwxyz_-" for ch in status)):
+            raise ValueError("Connection status must be a short lowercase label")
+        if status != self.connection:
+            self._generation += 1
+        self.connection = status
+
+    def observe(self, event: str, data: Mapping, *, received_at: float):
+        """Ignore unknown, unauthenticated or invalid data without refreshing age."""
+        if (not _finite(received_at) or not isinstance(data, Mapping)
+                or data.get("authenticated") is not True):
+            return
+        candidates = []
+        if event == "soc_candidate":
+            value = data.get("value")
+            if _finite(value) and 0 <= value <= 100:
+                candidates.append(("cms_batt_soc", value))
+        elif event in ("power_candidate", "battery_candidate"):
+            readings = data.get("readings")
+            if not isinstance(readings, (list, tuple)):
+                return
+            for item in readings:
+                if not isinstance(item, Mapping):
+                    continue
+                field, value, port = item.get("field"), item.get("value"), item.get("port")
+                if not _finite(value):
+                    continue
+                if event == "power_candidate":
+                    if field in _TOTALS and port is None:
+                        candidates.append((field, value))
+                    elif port in _PORTS and field in _PORT_FIELDS:
+                        candidates.append(((port, field), value))
+                elif field in _BATTERY_FIELDS and port is None:
+                    if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+                        continue
+                    if field == "cms_max_chg_soc" and value > 100:
+                        continue
+                    candidates.append((field, value))
+        for key, value in candidates:
+            previous = self._samples.get(key)
+            if previous is None or received_at >= previous.received_at:
+                self._samples[key] = _Sample(value, received_at, self._generation)
+                if self.last_sample_at is None or received_at > self.last_sample_at:
+                    self.last_sample_at = received_at
+
+    def _value(self, key, now):
+        sample = self._samples.get(key)
+        if (sample is None or self.connection != "connected"
+                or sample.generation != self._generation
+                or not 0 <= now - sample.received_at <= STALE_AFTER_SECONDS):
+            return None
+        return sample.value
+
+
+def _number(value):
+    if value is None:
+        return "—"
+    if value == 0:
+        return "0.0"
+    return f"{value:.1f}" if abs(value) < 10000 else f"{value:.3g}"
+
+
+def _join(groups, separator="  |  "):
+    result = []
+    for group in groups:
+        if result:
+            result.append((separator, "dim"))
+        result.extend(group)
+    return result
+
+
+def _fit(spans, width, color):
+    """Wrap before adding ANSI, so even tiny terminals never split an escape."""
+    chars = [(char, style) for text, style in spans for char in text]
+    lines = []
+    while chars:
+        end = min(width, len(chars))
+        if end < len(chars) and chars[end][0] != " ":
+            space = next((i for i in range(end - 1, 0, -1) if chars[i][0] == " "), 0)
+            end = space or end
+        chunk, chars = chars[:end], chars[end:]
+        while chunk and chunk[-1][0] == " ":
+            chunk.pop()
+        while chars and chars[0][0] == " ":
+            chars.pop(0)
+        pieces = []
+        index = 0
+        while index < len(chunk):
+            stop = index + 1
+            while stop < len(chunk) and chunk[stop][1] == chunk[index][1]:
+                stop += 1
+            text = "".join(char for char, _ in chunk[index:stop])
+            style = _COLORS.get(chunk[index][1])
+            pieces.append(f"\033[{style}m{text}\033[0m" if color and style else text)
+            index = stop
+        lines.append("".join(pieces))
+    return lines
+
+
+def render_board(state: BoardState, *, now: float, width: int, color: bool,
+                 recording: bool = False) -> str:
+    """Return a frame without cursor movement, terminal I/O or a trailing newline.
+
+    At 74+ columns include per-port V/A; at 44+ pair C1/C2 and C3/C4.
+    Narrower terminals stack ports. Stale/offline fields show —, not zero.
+    """
+    if not _finite(now):
+        raise ValueError("now must be finite monotonic seconds")
+    width = max(1, int(width))
+    def value(key):
+        return state._value(key, now)
+
+    soc, status, limit = (value(key) for key in
+                          ("cms_batt_soc", "cms_chg_dsg_state", "cms_max_chg_soc"))
+    status_text = {1: "Discharging (1)", 2: "Charging (2)"}.get(status)
+    if status_text is None:
+        status_text = "—" if status is None else f"Unknown ({status})"
+    status_style = "good" if status == 2 else "out" if status == 1 else "dim"
+    rows = [[("EcoFlow RAPID Pro", "")], _join([
+        [(f"Battery {_number(soc)}%", "" if soc is not None else "dim")],
+        [(status_text, status_style)],
+        [(f"Limit {limit if limit is not None else '—'}%", "" if limit is not None else "dim")],
+    ])]
+    rows.append(_join([
+        [(f"IN {_number(value(_TOTALS[0]))} W", "in" if value(_TOTALS[0]) is not None else "dim")],
+        [(f"OUT {_number(value(_TOTALS[1]))} W", "out" if value(_TOTALS[1]) is not None else "dim")],
+    ]))
+
+    def port_row(port):
+        power = value((port, "usb_pow"))
+        direction = "—" if power is None else "IN" if power > 0 else "OUT" if power < 0 else "IDLE"
+        style = "in" if direction == "IN" else "out" if direction == "OUT" else "dim"
+        spans = [(f"{port} {direction} {_number(abs(power) if power is not None else None)} W", style)]
+        if width >= 74:
+            for field, unit in (("usb_vol", "V"), ("usb_amp", "A")):
+                reading = value((port, field))
+                spans.append((f"  {_number(reading)} {unit}", "" if reading is not None else "dim"))
+        return spans
+
+    if width >= 44:
+        rows.extend(_join([port_row(a), port_row(b)]) for a, b in (("C1", "C2"), ("C3", "C4")))
+    else:
+        rows.extend(port_row(port) for port in _PORTS)
+    active = any(state._value(key, now) is not None for key in state._samples)
+    freshness = ("live" if active else "stale" if state.last_sample_at is not None else "waiting")
+    if state.connection != "connected":
+        freshness = "offline"
+    age = "—" if state.last_sample_at is None else f"{max(0, now - state.last_sample_at):.1f}s"
+    rows.append(_join([
+        [(state.connection, "good" if state.connection == "connected" else "dim")],
+        [(freshness, "good" if active else "dim")],
+        [(f"sample {age} ago", "dim")],
+        [("REC on" if recording else "REC off", "")],
+        [("Ctrl-C exit", "dim")],
+    ]))
+    return "\n".join(line for row in rows for line in _fit(row, width, color))

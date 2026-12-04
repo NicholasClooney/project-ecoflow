@@ -1,0 +1,211 @@
+"""User-visible board flows, runnable directly before the package migration."""
+
+import importlib.util
+from pathlib import Path
+import re
+import unittest
+
+
+_SPEC = importlib.util.spec_from_file_location(
+    "board_view", Path(__file__).resolve().parents[1] / "src/ecoflow_ble/board_view.py")
+_VIEW = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_VIEW)
+BoardState, render_board = _VIEW.BoardState, _VIEW.render_board
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def observe(state, event, at=10, **data):
+    state.observe(event, {"authenticated": True, **data}, received_at=at)
+
+
+def power(state, at=10, **ports):
+    observe(state, "power_candidate", at, readings=[
+        {"port": port, "field": "usb_pow", "value": value}
+        for port, value in ports.items()
+    ])
+
+
+def render(state, now=10, width=100, color=False, recording=False):
+    return render_board(state, now=now, width=width, color=color, recording=recording)
+
+
+class BoardViewTests(unittest.TestCase):
+    def setUp(self):
+        self.state = BoardState()
+        self.state.set_connection("connected")
+
+    def test_waiting_for_data_never_invents_a_zero_or_charge_state(self):
+        text = render(self.state)
+        for expected in ("Battery —%", "Limit —%", "IN — W", "OUT — W",
+                         "C1 — — W", "C2 — — W", "C3 — — W", "C4 — — W",
+                         "waiting", "sample — ago", "REC off", "Ctrl-C exit"):
+            self.assertIn(expected, text)
+        self.assertNotIn("0.0", text)
+        self.assertNotIn("Charging", text)
+
+    def test_wide_board_shows_paired_ports_and_independent_device_totals(self):
+        observe(self.state, "soc_candidate", value=79.5)
+        observe(self.state, "battery_candidate", readings=[
+            {"field": "cms_chg_dsg_state", "value": 2},
+            {"field": "cms_max_chg_soc", "value": 80},
+        ])
+        observe(self.state, "power_candidate", readings=[
+            {"field": "pow_in_sum_w", "value": 60.0},
+            {"field": "pow_out_sum_w", "value": 30.0},
+            {"port": "C2", "field": "usb_pow", "value": 59.7},
+            {"port": "C2", "field": "usb_vol", "value": 20.0},
+            {"port": "C2", "field": "usb_amp", "value": 3.0},
+            {"port": "C3", "field": "usb_pow", "value": -29.7},
+        ])
+        text = render(self.state, now=11, recording=True)
+        for expected in ("Battery 79.5%", "Charging (2)", "Limit 80%", "IN 60.0 W",
+                         "OUT 30.0 W", "C2 IN 59.7 W", "20.0 V", "3.0 A",
+                         "C3 OUT 29.7 W", "connected", "live", "sample 1.0s ago", "REC on"):
+            self.assertIn(expected, text)
+        self.assertRegex(text, r"C1[^\n]+C2")
+        self.assertRegex(text, r"C3[^\n]+C4")
+        self.assertNotIn("\x1b", text)
+
+    def test_narrow_board_stacks_ports_and_wraps_all_footer_controls(self):
+        power(self.state, C1=-12, C2=24, C3=0, C4=-0.0)
+        text = render(self.state, width=30)
+        for expected in ("C1 OUT 12.0 W", "C2 IN 24.0 W", "C3 IDLE 0.0 W",
+                         "C4 IDLE 0.0 W", "Ctrl-C exit", "REC off"):
+            self.assertIn(expected, text)
+        self.assertNotRegex(text, r"C1[^\n]+C2")
+        self.assertNotIn(" V", text)
+        self.assertNotIn(" A", text)
+        self.assertTrue(all(len(line) <= 30 for line in text.splitlines()))
+
+    def test_zero_total_is_reported_but_missing_port_remains_unknown(self):
+        observe(self.state, "power_candidate", readings=[
+            {"field": "pow_in_sum_w", "value": 0},
+            {"port": "C1", "field": "usb_amp", "value": 0.1},
+        ])
+        text = render(self.state)
+        self.assertIn("IN 0.0 W", text)
+        self.assertIn("OUT — W", text)
+        self.assertIn("C1 — — W", text)
+        self.assertIn("0.1 A", text)
+        self.assertIn("C2 — — W", text)
+
+    def test_state_enum_is_reported_without_net_power_or_limit_inference(self):
+        for number, label in ((1, "Discharging (1)"), (2, "Charging (2)"),
+                              (0, "Unknown (0)"), (99, "Unknown (99)")):
+            with self.subTest(state=number):
+                observe(self.state, "battery_candidate", readings=[
+                    {"field": "cms_chg_dsg_state", "value": number},
+                    {"field": "cms_max_chg_soc", "value": 80},
+                ])
+                observe(self.state, "soc_candidate", value=80)
+                self.assertIn(label, render(self.state))
+
+    def test_sparse_updates_expire_each_field_without_hiding_new_fields(self):
+        observe(self.state, "soc_candidate", value=70)
+        power(self.state, C1=20, C2=-10)
+        observe(self.state, "power_candidate", 14, readings=[
+            {"port": "C1", "field": "usb_amp", "value": 2},
+            {"port": "C2", "field": "usb_pow", "value": -12},
+        ])
+        observe(self.state, "battery_candidate", 15, readings=[], presence={})
+        text = render(self.state, now=16)
+        self.assertIn("Battery —%", text)
+        self.assertIn("C1 — — W", text)
+        self.assertIn("2.0 A", text)
+        self.assertIn("C2 OUT 12.0 W", text)
+        self.assertIn("sample 2.0s ago", text)
+        self.assertIn("live", text)
+        stale = render(self.state, now=20)
+        self.assertIn("stale", stale)
+        self.assertNotIn("live", stale)
+        self.assertIn("C2 — — W", stale)
+        self.assertIn("sample 6.0s ago", stale)
+
+    def test_disconnect_hides_live_values_immediately_and_reconnect_needs_new_data(self):
+        power(self.state, C2=50)
+        self.assertIn("C2 IN 50.0 W", render(self.state))
+        self.state.set_connection("disconnected")
+        text = render(self.state, now=10.1)
+        self.assertIn("disconnected", text)
+        self.assertIn("offline", text)
+        self.assertNotIn("live", text)
+        self.assertNotIn("50.0", text)
+        self.state.set_connection("connecting")
+        self.assertIn("connecting", render(self.state))
+        self.state.set_connection("connected")
+        self.assertNotIn("50.0", render(self.state))
+        power(self.state, at=11, C2=30)
+        self.state.set_connection("connected")
+        self.assertIn("C2 IN 30.0 W", render(self.state, now=11))
+
+    def test_unknown_empty_invalid_and_unauthenticated_events_do_not_refresh_age(self):
+        power(self.state, C1=20)
+        for event, data in [
+            ("unknown_frame", {"value": 90}),
+            ("soc_candidate", {"value": 101}),
+            ("soc_candidate", {"value": float("nan")}),
+            ("soc_candidate", {"value": True}),
+            ("soc_candidate", {"value": 90, "authenticated": False}),
+            ("battery_candidate", {"readings": []}),
+            ("battery_candidate", {"readings": [{"field": "cms_chg_dsg_state", "value": 1.5}]}),
+            ("power_candidate", {"readings": [{"field": "private", "value": 42}]}),
+            ("power_candidate", {"readings": [{"port": "A1", "field": "usb_pow", "value": 42}]}),
+            ("power_candidate", {"readings": [{"port": "C1", "field": "usb_pow", "value": float("inf")}]}),
+        ]:
+            observe(self.state, event, 14, **data)
+        text = render(self.state, now=16)
+        self.assertIn("stale", text)
+        self.assertIn("sample 6.0s ago", text)
+        self.assertIn("C1 — — W", text)
+        self.assertIn("Battery —%", text)
+
+    def test_older_samples_cannot_overwrite_newer_values_or_move_age_backwards(self):
+        power(self.state, at=12, C2=30)
+        power(self.state, at=10, C2=90)
+        observe(self.state, "soc_candidate", 11, value=75)
+        text = render(self.state, now=13)
+        self.assertIn("C2 IN 30.0 W", text)
+        self.assertIn("Battery 75.0%", text)
+        self.assertIn("sample 1.0s ago", text)
+
+    def test_malformed_inputs_cannot_print_control_codes_or_refresh_samples(self):
+        for status in ("connected\x1b[2J", "", None):
+            with self.assertRaises(ValueError):
+                self.state.set_connection(status)
+        for data in (None, {}, {"authenticated": True, "readings": None},
+                     {"authenticated": True, "readings": [None, {"value": 20}]},
+                     {"authenticated": True, "readings": [{"field": "pow_in_sum_w", "value": 10 ** 400}]}):
+            self.state.observe("power_candidate", data, received_at=10)
+        observe(self.state, "soc_candidate", float("inf"), value=90)
+        observe(self.state, "battery_candidate", readings=[
+            {"field": "cms_max_chg_soc", "value": 101},
+            {"field": "cms_chg_dsg_state", "value": -1},
+            {"field": "cms_chg_dsg_state", "value": 2 ** 32},
+        ])
+        self.assertIn("waiting", render(self.state))
+        self.assertIn("sample — ago", render(self.state))
+        with self.assertRaises(ValueError):
+            render(self.state, now=float("nan"))
+
+    def test_sample_remains_valid_at_expiry_boundary_then_expires(self):
+        power(self.state, C1=12)
+        self.assertIn("C1 IN 12.0 W", render(self.state, now=15))
+        self.assertIn("C1 — — W", render(self.state, now=15.001))
+
+    def test_colors_have_equivalent_text_and_fit_even_tiny_terminal_widths(self):
+        power(self.state, C1=12, C2=-24)
+        observe(self.state, "battery_candidate", readings=[{"field": "cms_chg_dsg_state", "value": 2}])
+        for width in (1, 12, 30, 44, 73, 74, 100):
+            with self.subTest(width=width):
+                colored = render(self.state, width=width, color=True)
+                plain = render(self.state, width=width)
+                self.assertEqual(ANSI.sub("", colored), plain)
+                self.assertTrue(all(len(line) <= width for line in plain.splitlines()))
+                self.assertIn("\x1b[36m", colored)
+                self.assertIn("\x1b[38;5;214m", colored)
+                self.assertIn("\x1b[32m", colored)
+                self.assertIn("\x1b[2m", colored)
+
+
+if __name__ == "__main__":
+    unittest.main()
