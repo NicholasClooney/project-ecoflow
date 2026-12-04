@@ -1,5 +1,22 @@
 (() => {
   "use strict";
+  const themeControl = document.getElementById("theme");
+  const themeKey = "ecoflow-board-theme";
+  function applyTheme(value) {
+    const theme = ["light", "dark"].includes(value) ? value : "system";
+    if (theme === "system") delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    themeControl.value = theme;
+  }
+  try { applyTheme(localStorage.getItem(themeKey)); } catch { applyTheme("system"); }
+  themeControl.addEventListener("change", () => {
+    applyTheme(themeControl.value);
+    try {
+      if (themeControl.value === "system") localStorage.removeItem(themeKey);
+      else localStorage.setItem(themeKey, themeControl.value);
+    } catch { /* The current page still works when browser storage is unavailable. */ }
+  });
+
   const UNKNOWN = "—";
   const POLL_MS = 1000;
   const TIMEOUT_MS = 1500;

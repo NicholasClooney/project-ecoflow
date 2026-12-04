@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>RAPID Pro · 电源面板</title>
   <link rel="stylesheet" href="./board.css">
   <script src="./board.js" defer></script>
@@ -42,7 +42,16 @@
         <div id="sample-age-row"><dt>数据年龄</dt><dd id="sample-age">—</dd></div>
         <div><dt>快照更新</dt><dd id="updated">—</dd></div>
       </dl>
-      <p>每秒刷新 · 只读监测</p>
+      <div class="footer-tools">
+        <p>每秒刷新 · 只读监测</p>
+        <label class="theme-control" for="theme">主题
+          <select id="theme" name="theme">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </label>
+      </div>
     </footer>
     <noscript><p class="notice">请启用 JavaScript 以获取实时数据。</p></noscript>
   </main>
