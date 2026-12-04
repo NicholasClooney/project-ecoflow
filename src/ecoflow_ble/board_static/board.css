@@ -81,7 +81,7 @@ dd { overflow-wrap: anywhere; text-align: right; }
   0%, 100% { background-color: rgb(45, 100, 75); }
   50% { background-color: rgb(45, 145, 75); }
 }
-.board[data-freshness="live"] .status::before { background: rgb(45, 100, 75); animation: live-toggle 2s steps(1, end) infinite; }
+.board[data-freshness="live"] .status::before { background: rgb(45, 100, 75); animation: live-toggle calc(2 * var(--board-live-step, 2s)) steps(1, end) infinite; }
 #recording::before { background: #778896; }
 #recording[data-recording="on"]::before { background: #c6383d; animation: status-breathe 2s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) {
