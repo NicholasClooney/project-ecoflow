@@ -11,6 +11,8 @@ import time
 from collections.abc import Mapping
 from typing import NamedTuple
 
+from .board_state_store import BoardTotals
+
 
 STALE_AFTER_SECONDS = 5.0
 _PORTS = ("C1", "C2", "C3", "C4")
@@ -51,6 +53,9 @@ class BoardState:
 
     def __init__(self, *, now=time.monotonic):
         self._now = now
+        self._session_started_at = now()
+        self._monitored_seconds = 0.0
+        self._connected_at = None
         self.connection = "disconnected"
         self.recording = False
         self.recording_error = False
@@ -67,6 +72,31 @@ class BoardState:
         self._previous_battery_state = None
         self._battery_observed_at = None
 
+    def restore_totals(self, totals: BoardTotals):
+        """Restore only cumulative values, once at startup before collecting.
+
+        Session time, connection, telemetry and the battery transition baseline
+        belong to this process and are never loaded from a previous run.
+        """
+        if not isinstance(totals, BoardTotals):
+            raise ValueError("totals must be BoardTotals")
+        if (type(totals.discharge_count) is not int or totals.discharge_count < 0
+                or any(not _finite(value) or value < 0 for value in
+                       (totals.monitored_total_seconds, totals.discharge_total_seconds))):
+            raise ValueError("Cumulative statistics must be finite and nonnegative")
+        self._monitored_seconds = totals.monitored_total_seconds
+        self.discharge_count = totals.discharge_count
+        self._discharge_seconds = totals.discharge_total_seconds
+
+    def totals(self, *, now: float) -> BoardTotals:
+        """Project cumulative values for checkpoints without losing fractions."""
+        if not _finite(now):
+            raise ValueError("now must be finite monotonic seconds")
+        monitored = self._monitored_seconds
+        if self._connected_at is not None:
+            monitored += max(0.0, now - self._connected_at)
+        return BoardTotals(monitored, self.discharge_count, self._discharge_total(now))
+
     def set_connection(self, status: str, *, now: float | None = None):
         if (not isinstance(status, str) or not status or len(status) > 32
                 or any(ch not in "abcdefghijklmnopqrstuvwxyz_-" for ch in status)):
@@ -75,6 +105,8 @@ class BoardState:
             raise ValueError("now must be finite monotonic seconds")
         if status != self.connection:
             instant = self._now() if now is None else now
+            self._monitored_seconds = self.totals(now=instant).monitored_total_seconds
+            self._connected_at = instant if status == "connected" else None
             self._discharge_seconds = self._discharge_total(instant)
             self._generation += 1
             self._previous_battery_state = None
@@ -179,10 +211,13 @@ class BoardState:
             freshness = "offline"
         recording_visible = self.recording if recording is None else bool(recording)
         elapsed = self.elapsed(now) if recording_visible else None
+        totals = self.totals(now=now)
         return {
             "connection": self.connection,
-            "discharge_count": self.discharge_count,
-            "discharge_total_seconds": int(self._discharge_total(now)),
+            "session_elapsed_seconds": max(0, int(now - self._session_started_at)),
+            "monitored_total_seconds": int(totals.monitored_total_seconds),
+            "discharge_count": totals.discharge_count,
+            "discharge_total_seconds": int(totals.discharge_total_seconds),
             "freshness": freshness,
             "sample_age_seconds": (None if self.last_sample_at is None
                                    else float(max(0, now - self.last_sample_at))),
@@ -380,6 +415,10 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         rows = rows[:2] + _debug_rows(state, now=now, width=width)
     rows.append([(f"Discharging × {snapshot['discharge_count']} · Total "
                   f"{_recording_duration(snapshot['discharge_total_seconds'])}", "")])
+    rows.append(_join([
+        [(f"Session {_recording_duration(snapshot['session_elapsed_seconds'])}", "")],
+        [(f"Monitored {_recording_duration(snapshot['monitored_total_seconds'])}", "")],
+    ]))
     connection, freshness = snapshot["connection"], snapshot["freshness"]
     age_seconds = snapshot["sample_age_seconds"]
     pulse = int((1 - math.cos(math.pi * (now % 2))) * 1.5 + 0.5)

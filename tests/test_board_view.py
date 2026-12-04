@@ -199,6 +199,8 @@ class BoardViewTests(unittest.TestCase):
         self.assertIn("C1 — — W", render(self.state, now=15.001))
 
     def test_snapshot_is_an_exact_json_allowlist_even_with_private_event_metadata(self):
+        self.state = BoardState(now=lambda: 10)
+        self.state.set_connection("connected", now=10)
         observe(self.state, "soc_candidate", value=73.5, device_id="private-sentinel",
                 raw="private-sentinel", identity={"secret": "private-sentinel"})
         observe(self.state, "battery_candidate", readings=[
@@ -218,6 +220,7 @@ class BoardViewTests(unittest.TestCase):
         snapshot = self.state.snapshot(now=11, recording=True)
         self.assertEqual(snapshot, {
             "connection": "connected", "freshness": "live", "sample_age_seconds": 1.0,
+            "session_elapsed_seconds": 1, "monitored_total_seconds": 1,
             "discharge_count": 0, "discharge_total_seconds": 0,
             "recording": True,
             "recording_elapsed_seconds": None, "recording_bytes": None,
