@@ -127,6 +127,14 @@ class CaptureLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(sys.platform == "darwin", "CoreBluetooth boundary requires macOS imports")
 class NativeLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.loop_errors = []
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: self.loop_errors.append(context))
+
+    async def asyncTearDown(self):
+        await asyncio.sleep(0)
+        self.assertEqual(self.loop_errors, [], "Native-boundary callback errors must fail the test")
+
     def native_boundary(self, *, connect_now=False, acknowledge_cancel=True, internal_seconds=None,
                         connect_at_cancel=False, disconnected_state=0):
         # Run the installed Bleak client and manager methods, replacing only
@@ -220,10 +228,10 @@ class NativeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[-1]["status"], "native_disconnected")
 
     async def test_internal_timeout_and_equal_deadline_races_still_confirm_cancellation(self):
-        for internal in [0.001, None]:
+        for internal in [0, None]:
             with self.subTest(internal=internal):
                 b = self.native_boundary(internal_seconds=internal)
-                task, records = await self.exercise(b, seconds=0.01)
+                task, records = await self.exercise(b, seconds=1 if internal == 0 else 0.01)
                 with self.assertRaises(TimeoutError):
                     await task
                 self.assertEqual(b.events.count("connect"), 1)

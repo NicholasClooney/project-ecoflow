@@ -271,15 +271,24 @@ The prior fingerprint, UUID, per-phase deadlines, capture health checks and
 confirmed CoreBluetooth cleanup remain in force.
 
 Wire notifications are saved in exclusive 0600 UTC JSONL. Keys, IV, sRand, seed,
-User ID and plaintext authentication packets are never logged or saved.
-Decrypted CRC-valid V3 packets outside command set `35` are saved as unknown;
-`02/FE:15` is only flagged as a P521 command candidate, with no field decoding
-or verification. Unrecognized decrypted layouts (including V19/sentinel/XOR)
-retain their original encrypted wire evidence and only plaintext length metadata,
-since they could contain an unrecognized authentication message. No plaintext
-is printed. Saved ciphertext cannot be decrypted later without the deliberately
-unsaved session keys. `authenticated_capture_only` still sets
+User ID and decrypted packet contents are never logged or saved, before or after
+authentication. Unknown decrypted payloads may contain private information even
+when their command set is not `35`. Only stage, routing/command and length
+metadata is recorded; `02/FE:15` is only flagged as a P521 command candidate,
+with no field decoding or verification. Future numeric fields require separate
+evidence and an explicit recording allowlist. Original wire evidence remains
+private. Saved ciphertext cannot be decrypted later without the deliberately
+unsaved session keys. The parser keeps partial frames across the transition from
+the auth reply to receive-only capture; later rejection checks use the full
+source/destination/subaddress/command route. `authenticated_capture_only` still sets
 `telemetry_available: false` and `app_verified: false`.
+
+Type7 live runs refuse a nonempty `BLEAK_LOGGING` environment variable or a DEBUG
+effective level on Bleak (including inherited root, disabled parent and explicitly
+configured child loggers), before importing Bleak or operating the radio. The pinned macOS backend
+logs outbound GATT wire bytes at DEBUG, including encrypted authentication writes.
+Unset `BLEAK_LOGGING` and leave Bleak debug logging disabled; do not capture those
+third-party wire logs into reports or other tool logs. The CLI does not copy them.
 
 For an existing trusted ID, a previous successful setup of this same owned
 account in ha-ef-ble stores `user_id` locally in its config entry and

@@ -7,6 +7,8 @@ ID, time sync, ACK, configuration, binding or firmware commands are used.
 import argparse
 import asyncio
 import json
+import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -291,8 +293,26 @@ async def corebluetooth_client(device, disconnected, *, make_client, seconds, em
         await finish_cleanup(cleanup)
 
 
+def reject_wire_debug_logging():
+    """Pinned Bleak logs GATT write bytes at DEBUG. Refuse before importing it.
+
+    Environment presence alone is insufficient: an embedding caller may already
+    have enabled a Bleak child logger or DEBUG on the root logger.
+    """
+    if os.environ.get("BLEAK_LOGGING"):
+        raise ValueError("Disable BLEAK_LOGGING before running a Type7 diagnostic")
+    loggers = [logging.getLogger("bleak")]
+    loggers.extend(logger for name, logger in logging.Logger.manager.loggerDict.items()
+                   if name.startswith("bleak.") and isinstance(logger, logging.Logger))
+    # A disabled parent still passes child records to its handlers; future Bleak
+    # children can inherit its DEBUG level. Inspect effective levels, not disabled.
+    if any(logger.getEffectiveLevel() <= logging.DEBUG for logger in loggers):
+        raise ValueError("Disable Bleak DEBUG logging before running a Type7 diagnostic")
+
+
 async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
               mode="p511_type7_key_exchange"):
+    reject_wire_debug_logging()
     from importlib.metadata import version
     if sys.platform != "darwin" or version("bleak") != "3.1.0":
         raise RuntimeError("Live Type7 requires the reviewed macOS Bleak 3.1.0 backend")

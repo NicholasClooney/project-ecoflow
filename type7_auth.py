@@ -12,7 +12,7 @@ import sys
 import warnings
 
 from capture import Capture, default_path, positive_seconds
-from type7 import ReplyFrames, identity_from_capture, run
+from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run
 from upstream import UPSTREAM_COMMIT, load_session_primitives
 
 
@@ -116,9 +116,14 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                  bytes=len(packet.payload), plaintext_saved=False)
         else:
             emit("unknown_frame", stage="decrypted", src=packet.src, dst=packet.dst,
-                 command_set=packet.cmd_set, command=packet.cmd_id, hex=raw.hex(),
+                 command_set=packet.cmd_set, command=packet.cmd_id, bytes=len(packet.payload),
+                 plaintext_saved=False,
                  candidate_p521_command=(packet.src == 2 and packet.cmd_set == 0xFE and packet.cmd_id == 0x15),
                  fields_verified=False, app_verified=False)
+
+    def is_reply(packet, command):
+        return (packet.src, packet.dst, packet.dsrc, packet.ddst, packet.cmd_set, packet.cmd_id) == (
+            0x35, 0x21, 1, 1, 0x35, command)
 
     async def packets(frames):
         result = []
@@ -130,19 +135,16 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
             packet = strict_packet(raw, codecs)
             observe(raw, packet)
             if packet is not None:
-                if (authenticated and (packet.src, packet.cmd_set, packet.cmd_id) == (0x35, 0x35, 0x86)
-                        and packet.payload != b"\x00"):
+                if authenticated and is_reply(packet, 0x86) and packet.payload != b"\x00":
                     raise PermissionError("Authentication was rejected during receive-only capture")
                 result.append(packet)
         return result
 
-    async def command_reply(command):
-        frames = ReplyFrames(codecs.crc16, frame_type=0x10)
+    async def command_reply(command, frames):
         while True:
             found = []
             for packet in await packets(frames):
-                if (packet.src, packet.dst, packet.dsrc, packet.ddst, packet.cmd_set, packet.cmd_id) == (
-                        0x35, 0x21, 1, 1, 0x35, command):
+                if is_reply(packet, command):
                     found.append(packet.payload)
             if found:
                 if any(value != found[0] for value in found):
@@ -168,7 +170,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     emit("protocol_stage", status="session_key_derived", authenticated=False, secrets_saved=False)
 
     await send("auth_status")
-    status = await command_reply(0x89)
+    status = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
     emit("protocol_stage", status="auth_status_observed", authenticated=False,
          bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
     if user_id is None:
@@ -178,13 +180,16 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     # Its binding semantics are not inferred. Changed layouts stop before identity.
     if status != b"\x01\x00":
         raise ValueError("Unreviewed auth-status layout; account identity was not sent")
+    # Start a fresh matching window for the new request, then keep this same
+    # parser through receive-only capture. A following frame can start in the
+    # notification containing the auth reply and finish in a later notification.
+    frames = ReplyFrames(codecs.crc16, frame_type=0x10)
     await send("owned_account_auth")
-    if await command_reply(0x86) != b"\x00":
+    if await command_reply(0x86, frames) != b"\x00":
         raise PermissionError("Device rejected or did not recognize the owned identity")
     authenticated = True
     emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
 
-    frames = ReplyFrames(codecs.crc16, frame_type=0x10)
     deadline = asyncio.timeout(listen_seconds)
     try:
         async with deadline:
@@ -216,6 +221,7 @@ def main():
         if not args.execute_session:
             print("Offline session primitives validated; no identity prompt, Bluetooth or account network access.")
             return
+        reject_wire_debug_logging()
         user_id = private_user_id() if args.authenticate_owned_account else None
         async def driver(**kwargs):
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
@@ -236,7 +242,7 @@ def main():
                 raise SystemExit(1)
         print("Bounded diagnostic completed; telemetry remains unverified.")
     except (OSError, ValueError, ImportError, EOFError, getpass.GetPassWarning):
-        parser.exit(1, "Private preflight failed; check local evidence, dependencies and explicit identity input.\n")
+        parser.exit(1, "Private preflight failed; check local evidence, dependencies, logging configuration and identity input.\n")
 
 
 if __name__ == "__main__":

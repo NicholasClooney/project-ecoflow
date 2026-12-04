@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+from capture import Capture
 from type7 import NOTIFY, SERVICE, WRITE, parse_identity, session
 from type7_auth import encrypted_session, private_user_id, session_exchange, strict_packet, validate_user_id
 from upstream import load_codecs, load_session_primitives
@@ -37,6 +38,42 @@ class IdentityInputTests(unittest.TestCase):
             private_user_id(isatty=lambda: True, read_secret=cannot_hide)
         self.assertEqual(private_user_id(isatty=lambda: True, read_secret=lambda _: "123456789"), "123456789")
 
+    def test_wire_debug_logging_is_rejected_before_bleak_import_or_any_radio_capability(self):
+        script = """
+import asyncio, builtins, logging, os
+from type7 import run
+mode = os.environ['TEST_DEBUG_MODE']
+if mode == 'root':
+    logging.getLogger().setLevel(logging.DEBUG)
+elif mode == 'child':
+    logging.getLogger('bleak.backends.corebluetooth.client').setLevel(logging.DEBUG)
+elif mode == 'disabled_parent':
+    logging.getLogger('bleak').setLevel(logging.DEBUG)
+    logging.getLogger('bleak').disabled = True
+original = builtins.__import__
+def guarded(name, *args, **kwargs):
+    if name == 'bleak' or name.startswith('bleak.'):
+        raise AssertionError('Bleak was imported before logging refusal')
+    return original(name, *args, **kwargs)
+builtins.__import__ = guarded
+try:
+    asyncio.run(run(None, None, None, None))
+except ValueError:
+    print('blocked before Bluetooth')
+else:
+    raise AssertionError('Unsafe logging configuration was accepted')
+"""
+        for mode in ["environment", "root", "child", "disabled_parent"]:
+            with self.subTest(mode=mode):
+                environment = dict(os.environ, TEST_DEBUG_MODE=mode)
+                environment.pop("BLEAK_LOGGING", None)
+                if mode == "environment":
+                    environment["BLEAK_LOGGING"] = "1"
+                result = subprocess.run([sys.executable, "-c", script], env=environment,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "blocked before Bluetooth")
+
 
 @unittest.skipUnless(os.environ.get("ECOFLOW_TEST_UPSTREAM"), "optional pinned checkout not supplied")
 class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +84,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         session_key = hashlib.md5(b"table-fixture-16!" + srand).digest()
         active = codecs.encryption(session_key, initial.iv)
         queue, writes, records = asyncio.Queue(), [], []
+        hooks = SimpleNamespace(before_status=b"", auth_chunks=None)
         user_id, serial = "123456789", b"P511SYNTHETI0000"
         token = hashlib.md5(user_id.encode() + serial).hexdigest().upper().encode()
 
@@ -55,8 +93,8 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
             return session_key
         codecs.derive = derive
 
-        async def encrypted_reply(command, payload, *, src=0x35, dst=0x21):
-            packet = codecs.Packet(src, dst, 0x35, command, payload, 1, 1, 3)
+        async def encrypted_reply(command, payload, *, src=0x35, dst=0x21, dsrc=1, ddst=1):
+            packet = codecs.Packet(src, dst, 0x35, command, payload, dsrc, ddst, 3)
             return await codecs.assembler(active).encode(packet)
 
         async def write(raw):
@@ -102,7 +140,7 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                         reply = reply[:-2] + bytes([reply[-2] ^ 1, reply[-1]])
                     if scenario == "stale_auth_then_rejected":
                         reply += await encrypted_reply(0x86, b"\x00")
-                    queue.put_nowait(reply)
+                    queue.put_nowait(hooks.before_status + reply)
                 elif len(writes) == 3:
                     self.assertEqual((packet.cmd_id, packet.payload), (0x86, token))
                     writes.append("owned_account_auth")
@@ -113,7 +151,13 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                         queue.put_nowait(await codecs.assembler(active).encode(data))
                     else:
                         rejected = scenario in ("rejected", "stale_auth_then_rejected")
-                        queue.put_nowait(await encrypted_reply(0x86, b"\x06" if rejected else b"\x00"))
+                        reply = await encrypted_reply(0x86, b"\x06" if rejected else b"\x00")
+                        if hooks.auth_chunks is not None:
+                            queue.put_nowait(reply + hooks.auth_chunks[0])
+                            for chunk in hooks.auth_chunks[1:]:
+                                queue.put_nowait(chunk)
+                            return
+                        queue.put_nowait(reply)
                         if scenario == "late_rejection":
                             queue.put_nowait(await encrypted_reply(0x86, b"\x06"))
                         data = codecs.Packet(2, 0x21, 0xFE, 0x15, b"unknown data", 1, 1, 3)
@@ -128,6 +172,8 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(codecs=codecs, writes=writes, records=records, user_id=user_id,
                                serial=serial, token=token, srand=srand, key=session_key,
                                write=write, receive=queue.get, queue=queue,
+                               hooks=hooks, encrypted_reply=encrypted_reply,
+                               encrypt_packet=codecs.assembler(active).encode,
                                emit=lambda event, **kw: records.append(dict(event=event, **kw)),
                                generate=lambda: (b"p" * 40, peer))
 
@@ -155,6 +201,68 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         for secret in [f.user_id, f.token.decode(), f.token.hex(), f.srand.hex(), f.key.hex(), (b"v" * 16).hex()]:
             self.assertNotIn(secret, text)
         self.assertTrue(all(not r.get("hex") for r in f.records if r["event"] == "auth_frame"))
+
+    async def test_private_capture_never_persists_unknown_plaintext_before_or_after_authentication(self):
+        marker = b"unreviewed-private-payload-marker"
+        for authenticate in [False, True]:
+            with self.subTest(authenticate=authenticate), tempfile.TemporaryDirectory() as directory:
+                f = self.fixture()
+                packet = f.codecs.Packet(2, 0x21, 0xFE, 0x15, marker, 1, 1, 3)
+                ciphertext = await f.encrypt_packet(packet)
+                f.hooks.before_status = ciphertext
+                f.hooks.auth_chunks = [ciphertext]
+                path = Path(directory) / "capture.jsonl"
+                with Capture(path) as capture:
+                    f.emit = capture.emit
+                    async def receive():
+                        raw = await f.queue.get()
+                        capture.emit("raw", hex=raw.hex())
+                        return raw
+                    f.receive = receive
+                    result = await self.operation(f, authenticate=authenticate)
+                text = path.read_text()
+                self.assertNotIn(marker.decode(), text)
+                self.assertNotIn(marker.hex(), text)
+                self.assertNotIn(packet.to_bytes().hex(), text)
+                records = [json.loads(line) for line in text.splitlines()]
+                unknown = [r for r in records if r.get("candidate_p521_command")]
+                self.assertEqual(len(unknown), 2 if authenticate else 1)
+                self.assertTrue(all(not r["plaintext_saved"] and r["bytes"] == len(marker) for r in unknown))
+                self.assertTrue(all("hex" not in r for r in records if r["event"] != "raw"))
+                self.assertTrue(any(ciphertext.hex() in r["hex"] for r in records if r["event"] == "raw"))
+                self.assertEqual(len(f.writes), 4 if authenticate else 3)
+                self.assertEqual(result["authenticated"], authenticate)
+
+    async def test_auth_reply_and_successor_frames_survive_coalescing_and_split_boundaries(self):
+        for split in [None, 1, 2, 5, 6, 7, 17, -1]:
+            with self.subTest(split=split):
+                f = self.fixture()
+                packet = f.codecs.Packet(2, 0x21, 0xFE, 0x15, b"unreviewed data", 1, 1, 3)
+                following = await f.encrypt_packet(packet)
+                f.hooks.auth_chunks = [following] if split is None else [following[:split], following[split:]]
+                result = await self.operation(f, authenticate=True)
+                self.assertTrue(result["authenticated"])
+                self.assertEqual(len([r for r in f.records if r.get("candidate_p521_command")]), 1)
+                self.assertEqual(len(f.writes), 4)
+
+    async def test_rejection_spanning_auth_transition_is_processed_and_requires_the_full_route(self):
+        for split in [None, 1, 5, 17, -1]:
+            with self.subTest(split=split):
+                f = self.fixture()
+                rejection = await f.encrypted_reply(0x86, b"\x06")
+                f.hooks.auth_chunks = [rejection] if split is None else [rejection[:split], rejection[split:]]
+                with self.assertRaises((PermissionError, ValueError)):
+                    await self.operation(f, authenticate=True)
+                self.assertEqual(len(f.writes), 4)
+        for field in ["src", "dst", "dsrc", "ddst"]:
+            with self.subTest(field=field):
+                f = self.fixture()
+                unrelated = await f.encrypted_reply(0x86, b"\x06", **{field: 3})
+                # Arrives after the successful auth response, during receive-only.
+                f.hooks.auth_chunks = [b"", unrelated]
+                result = await self.operation(f, authenticate=True)
+                self.assertTrue(result["authenticated"])
+                self.assertEqual(len(f.writes), 4)
 
     async def test_unreviewed_handshake_and_status_layouts_stop_before_later_writes(self):
         for scenario, count in [("bad_public", 1), ("bad_key_ciphertext", 2),
