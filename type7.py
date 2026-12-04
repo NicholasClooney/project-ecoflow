@@ -73,8 +73,9 @@ def transport_handles(services):
 
 class ReplyFrames:
     """Bounded framing; only CRC-checked unencrypted command envelopes qualify."""
-    def __init__(self, crc16):
+    def __init__(self, crc16, *, frame_type=0):
         self.crc16 = crc16
+        self.frame_type = frame_type
         self.buffer = b""
 
     def feed(self, chunk):
@@ -97,7 +98,7 @@ class ReplyFrames:
             if len(self.buffer) < end:
                 break
             frame, self.buffer = self.buffer[:end], self.buffer[end:]
-            if (frame[2:4] == b"\x00\x01"
+            if (frame[2:4] == bytes([self.frame_type, 1])
                     and self.crc16(frame[:-2]) == int.from_bytes(frame[-2:], "little")):
                 replies.append(frame[6:-2])
         return replies
@@ -169,8 +170,9 @@ class Inbox:
         return self.queue.get_nowait()
 
 
-async def session(expected, log, *, discover, open_client, codecs, generate, timeout):
-    log.emit("session_start", mode="p511_type7_key_exchange", upstream_commit=UPSTREAM_COMMIT,
+async def session(expected, log, *, discover, open_client, codecs, generate, timeout,
+                  driver=None, write_limit=1, mode="p511_type7_key_exchange"):
+    log.emit("session_start", mode=mode, upstream_commit=UPSTREAM_COMMIT,
              authenticated=False, firmware_source="user_report_6.1.0.1_not_verified")
     # Bleak's find helper starts its own timer only AFTER scanner.__aenter__.
     # This outer deadline also covers authorization/ready and scanner teardown.
@@ -204,21 +206,28 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
 
                 await client.start_notify(notify_handle, notification)
                 inbox.check()
-                sent = False
+                sent = 0
                 async def write_once(raw):
                     nonlocal sent, matching
-                    if sent:
-                        raise RuntimeError("Only one public-key exchange write is permitted")
+                    if sent >= write_limit:
+                        raise RuntimeError("Protocol write budget exceeded")
                     inbox.check()
-                    sent = True
+                    sent += 1
+                    # Older stages cannot satisfy a newly sent request.
+                    while not inbox.queue.empty():
+                        inbox.queue.get_nowait()
                     # No await between opening this window and invoking the write.
                     # A peer may reply before the with-response write completes.
                     matching = True
                     await client.write_gatt_char(write_handle, raw, response=True)
                     inbox.check()
 
-                await exchange_only(encode=codecs.encode, crc16=codecs.crc16, generate=generate,
-                                    write=write_once, receive=inbox.receive, emit=log.emit)
+                if driver is None:
+                    await exchange_only(encode=codecs.encode, crc16=codecs.crc16, generate=generate,
+                                        write=write_once, receive=inbox.receive, emit=log.emit)
+                    result = dict(status="preauth_only", authenticated=False)
+                else:
+                    result = await driver(write=write_once, receive=inbox.receive, emit=log.emit)
         finally:
             matching = False
             closing = True
@@ -226,8 +235,7 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
     # Drain callbacks already queued on this loop before recording completion.
     await asyncio.sleep(0)
     inbox.check()
-    log.emit("session_end", status="preauth_only", authenticated=False, telemetry_available=False,
-             app_verified=False)
+    log.emit("session_end", **result, telemetry_available=False, app_verified=False)
 
 
 async def finish_cleanup(cleanup):
@@ -283,7 +291,8 @@ async def corebluetooth_client(device, disconnected, *, make_client, seconds, em
         await finish_cleanup(cleanup)
 
 
-async def run(args, expected, codecs, log):
+async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
+              mode="p511_type7_key_exchange"):
     from importlib.metadata import version
     if sys.platform != "darwin" or version("bleak") != "3.1.0":
         raise RuntimeError("Live Type7 requires the reviewed macOS Bleak 3.1.0 backend")
@@ -306,7 +315,8 @@ async def run(args, expected, codecs, log):
                                     seconds=args.timeout, emit=log.emit)
 
     await session(expected, log, discover=discover, open_client=open_client, codecs=codecs,
-                  generate=generate_exchange, timeout=lambda: asyncio.timeout(args.timeout))
+                  generate=generate_exchange, timeout=lambda: asyncio.timeout(args.timeout),
+                  driver=driver, write_limit=write_limit, mode=mode)
 
 
 def main():

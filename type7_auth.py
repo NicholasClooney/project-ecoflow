@@ -1,0 +1,243 @@
+"""Explicit Type7 session diagnostic using operator-owned upstream primitives.
+
+No HA lifecycle, cloud login, telemetry request, ACK, time sync or configuration.
+All secrets stay in process memory. Default CLI operation is entirely offline.
+"""
+
+import argparse
+import asyncio
+import getpass
+import hashlib
+import sys
+import warnings
+
+from capture import Capture, default_path, positive_seconds
+from type7 import ReplyFrames, identity_from_capture, run
+from upstream import UPSTREAM_COMMIT, load_session_primitives
+
+
+def validate_user_id(value):
+    if not isinstance(value, str) or not (1 <= len(value) <= 32) or not value.isascii() or not value.isdigit():
+        raise ValueError("Use the existing numeric ID of the device-bound account")
+    if int(value) == 0:
+        raise ValueError("An empty/default account identity is not permitted")
+    return value
+
+
+def private_user_id(*, isatty=None, read_secret=None):
+    # Refuse getpass's echoing fallback, redirected input and accidental secrets
+    # on a command line. No network lookup and no persistence.
+    if not (isatty or sys.stdin.isatty)():
+        raise ValueError("Owned-account authentication requires an interactive terminal")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        value = (read_secret or getpass.getpass)("Existing User ID of your device-bound EcoFlow account (hidden): ")
+    return validate_user_id(value)
+
+
+def session_exchange(codecs):
+    import ecdsa
+    private = ecdsa.SigningKey.generate(curve=ecdsa.SECP160r1)
+    def peer(raw):
+        public = ecdsa.VerifyingKey.from_string(raw, curve=ecdsa.SECP160r1, validate_point=True)
+        shared = ecdsa.ECDH(ecdsa.SECP160r1, private, public).generate_sharedsecret_bytes()
+        return codecs.encryption(shared[:16], hashlib.md5(shared).digest())
+    return private.get_verifying_key().to_string(), peer
+
+
+def strict_packet(raw, codecs):
+    """Only reviewed CRC-protected V3; do not let upstream log malformed secrets.
+
+    V19/sentinel/XOR or other layouts remain unknown. No P521 assumptions.
+    """
+    if (len(raw) < 20 or raw[:2] != b"\xaa\x03"
+            or len(raw) != 20 + int.from_bytes(raw[2:4], "little")
+            or codecs.crc8(raw[:4]) != raw[4]
+            or codecs.crc16(raw[:-2]) != int.from_bytes(raw[-2:], "little")):
+        return None
+    return codecs.Packet(raw[12], raw[13], raw[16], raw[17], raw[18:-2], raw[14], raw[15], 3)
+
+
+async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=None,
+                            listen_seconds=5, generate=None):
+    """Three fixed writes without identity, four with explicit owned identity.
+
+    Authentication succeeds ONLY on the matching 35:86 response with payload 00.
+    Receiving ordinary data never authenticates the link.
+    """
+    if user_id is not None:
+        validate_user_id(user_id)
+    public, peer = (generate or (lambda: session_exchange(codecs)))()
+    if len(public) != 40:
+        raise ValueError("Unexpected ephemeral key length")
+    order = ["public_key", "key_info", "auth_status"]
+    if user_id is not None:
+        order.append("owned_account_auth")
+    sent = 0
+    encryption = None
+    authenticated = False
+
+    async def send(stage):
+        nonlocal sent
+        if sent >= len(order) or stage != order[sent]:
+            raise RuntimeError("Outbound protocol whitelist violation")
+        if stage == "public_key":
+            raw = codecs.encode(b"\x01\x00" + public)
+        elif stage == "key_info":
+            raw = codecs.encode(b"\x02")
+        else:
+            payload = b""
+            command = 0x89
+            if stage == "owned_account_auth":
+                command = 0x86
+                payload = hashlib.md5(user_id.encode("ascii") + serial).hexdigest().upper().encode("ascii")
+            packet = codecs.Packet(0x21, 0x35, 0x35, command, payload, 1, 1, 3)
+            raw = await codecs.assembler(encryption).encode(packet)
+        sent += 1
+        # Never record serialized auth packets, identity, seed, IV or keys.
+        emit("protocol_tx_attempt", stage=stage, bytes=len(raw), payload_saved=False)
+        await write(raw)
+        emit("protocol_tx_completed", stage=stage)
+
+    async def simple_reply(command):
+        frames = ReplyFrames(codecs.crc16)
+        while True:
+            for payload in frames.feed(await receive()):
+                if payload[:1] == bytes([command]):
+                    return payload
+                emit("unknown_frame", stage="handshake", plaintext_saved=False)
+
+    def observe(raw, packet):
+        if packet is None:
+            # Could be an unrecognized authentication layout. Do not persist it.
+            emit("unknown_frame", stage="decrypted", bytes=len(raw), plaintext_saved=False)
+        elif packet.cmd_set == 0x35:
+            emit("auth_frame", src=packet.src, dst=packet.dst, command=packet.cmd_id,
+                 bytes=len(packet.payload), plaintext_saved=False)
+        else:
+            emit("unknown_frame", stage="decrypted", src=packet.src, dst=packet.dst,
+                 command_set=packet.cmd_set, command=packet.cmd_id, hex=raw.hex(),
+                 candidate_p521_command=(packet.src == 2 and packet.cmd_set == 0xFE and packet.cmd_id == 0x15),
+                 fields_verified=False, app_verified=False)
+
+    async def packets(frames):
+        result = []
+        for ciphertext in frames.feed(await receive()):
+            if not ciphertext or len(ciphertext) % 16:
+                emit("unknown_frame", stage="encrypted", plaintext_saved=False)
+                continue
+            raw = await encryption.decrypt(ciphertext)
+            packet = strict_packet(raw, codecs)
+            observe(raw, packet)
+            if packet is not None:
+                if (authenticated and (packet.src, packet.cmd_set, packet.cmd_id) == (0x35, 0x35, 0x86)
+                        and packet.payload != b"\x00"):
+                    raise PermissionError("Authentication was rejected during receive-only capture")
+                result.append(packet)
+        return result
+
+    async def command_reply(command):
+        frames = ReplyFrames(codecs.crc16, frame_type=0x10)
+        while True:
+            found = []
+            for packet in await packets(frames):
+                if (packet.src, packet.dst, packet.dsrc, packet.ddst, packet.cmd_set, packet.cmd_id) == (
+                        0x35, 0x21, 1, 1, 0x35, command):
+                    found.append(packet.payload)
+            if found:
+                if any(value != found[0] for value in found):
+                    raise ValueError("Conflicting authentication replies")
+                return found[0]
+
+    await send("public_key")
+    reply = await simple_reply(1)
+    if len(reply) != 43 or reply[1:3] != b"\x00\x00":
+        raise ValueError("Unreviewed public-key reply")
+    encryption = peer(reply[3:])
+    emit("protocol_stage", status="ecdh_reply_validated", authenticated=False)
+
+    await send("key_info")
+    reply = await simple_reply(2)
+    if len(reply) != 33:
+        raise ValueError("Unreviewed key-info ciphertext layout")
+    info = await encryption.decrypt(reply[1:])
+    if len(info) != 18:
+        raise ValueError("Unreviewed key-info plaintext layout")
+    key = await codecs.derive(info[16:18], info[:16])
+    encryption = codecs.encryption(key, encryption.iv)
+    emit("protocol_stage", status="session_key_derived", authenticated=False, secrets_saved=False)
+
+    await send("auth_status")
+    status = await command_reply(0x89)
+    emit("protocol_stage", status="auth_status_observed", authenticated=False,
+         bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
+    if user_id is None:
+        return dict(status="auth_status_only", authenticated=False)
+
+    # This is the only status layout exercised by the pinned upstream auth test.
+    # Its binding semantics are not inferred. Changed layouts stop before identity.
+    if status != b"\x01\x00":
+        raise ValueError("Unreviewed auth-status layout; account identity was not sent")
+    await send("owned_account_auth")
+    if await command_reply(0x86) != b"\x00":
+        raise PermissionError("Device rejected or did not recognize the owned identity")
+    authenticated = True
+    emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
+
+    frames = ReplyFrames(codecs.crc16, frame_type=0x10)
+    deadline = asyncio.timeout(listen_seconds)
+    try:
+        async with deadline:
+            while True:
+                await packets(frames)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+    return dict(status="authenticated_capture_only", authenticated=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Offline by default; bounded P511 Type7 encrypted diagnostic")
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--evidence", required=True)
+    parser.add_argument("--upstream", required=True, help=f"Operator checkout at {UPSTREAM_COMMIT}")
+    parser.add_argument("--execute-session", action="store_true", help="Explicit live mode; stop after auth-status by default")
+    parser.add_argument("--authenticate-owned-account", action="store_true", help="Prompt locally for your existing device-bound User ID")
+    parser.add_argument("--timeout", type=positive_seconds, default=20, help="Per-phase outer deadline, maximum 30 seconds")
+    parser.add_argument("--listen-seconds", type=positive_seconds, default=5, help="Receive-only window after explicit authentication")
+    parser.add_argument("--output")
+    args = parser.parse_args()
+    if args.timeout > 30 or args.listen_seconds >= args.timeout:
+        parser.error("Use timeout <=30 and listen-seconds < timeout")
+    try:
+        expected = identity_from_capture(args.evidence, args.device)
+        codecs = load_session_primitives(args.upstream)
+        import ecdsa  # noqa: F401
+        if not args.execute_session:
+            print("Offline session primitives validated; no identity prompt, Bluetooth or account network access.")
+            return
+        user_id = private_user_id() if args.authenticate_owned_account else None
+        async def driver(**kwargs):
+            return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
+                                           listen_seconds=args.listen_seconds, **kwargs)
+        path = args.output or default_path("type7-session")
+        with Capture(path) as log:
+            print(f"Private evidence: {path}", file=sys.stderr)
+            try:
+                asyncio.run(run(args, expected, codecs, log, driver=driver,
+                                write_limit=4 if user_id is not None else 3,
+                                mode="p511_type7_encrypted_diagnostic"))
+            except KeyboardInterrupt:
+                log.emit("session_end", status="interrupted", authenticated=False)
+                raise SystemExit(130)
+            except Exception as exc:
+                log.emit("error", error_type=type(exc).__name__, authenticated=False)
+                print(f"Session stopped ({type(exc).__name__}); no telemetry validation.", file=sys.stderr)
+                raise SystemExit(1)
+        print("Bounded diagnostic completed; telemetry remains unverified.")
+    except (OSError, ValueError, ImportError, EOFError, getpass.GetPassWarning):
+        parser.exit(1, "Private preflight failed; check local evidence, dependencies and explicit identity input.\n")
+
+
+if __name__ == "__main__":
+    main()

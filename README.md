@@ -4,11 +4,12 @@ A small Python CLI for inspecting an EcoFlow RAPID Pro **20,000mAh / 230W**
 (built-in 100W C1 cable, user-reported firmware **6.1.0.1**) from macOS.
 
 **RAPID Pro 230W telemetry compatibility is unverified.** This version scans
-advertisements and inventories GATT. It recognizes transport UUID hints, but
-does not authenticate, subscribe to, or decode the proprietary EcoFlow protocol.
-An optional, explicitly invoked P511/Type7 **pre-auth public-key exchange** is
-available for the exact locally evidenced candidate; it does not authenticate
-the user or provide telemetry (see below). The only implemented telemetry
+advertisements and inventories GATT with the default commands. Optional,
+explicitly invoked P511/Type7 diagnostics support a public-key exchange and
+a separately gated encrypted session for the exact locally evidenced candidate.
+The public-key exchange succeeded in one hardware trial; the new key-info,
+auth-status and owned-account stages have only offline tests. None provides
+verified proprietary telemetry. The only implemented telemetry
 profile is the Bluetooth standard Battery
 Service, if the selected device exposes a single readable Battery Level.
 That profile supplies integer SOC only; it does not supply input/output power
@@ -24,7 +25,8 @@ uv run python scan.py --seconds 15
 ```
 
 Or use `python3.13 -m venv .venv`, activate it, and `python -m pip install -e .`.
-Installed entry points are `ecoflow-scan`, `ecoflow-probe`, and `ecoflow-inspect`.
+Installed entry points include `ecoflow-scan`, `ecoflow-probe`, `ecoflow-inspect`,
+`ecoflow-type7`, and `ecoflow-type7-session` (the last two require the optional extra).
 `uv.lock` records the environment used for offline checks.
 
 On macOS, grant Bluetooth access to the application hosting Python/your terminal
@@ -200,17 +202,100 @@ Neither an account User ID nor a password/token is accepted by this phase.
 The ephemeral private/shared keys are not logged or saved; the logged request
 contains a public key only. `preauth_only` is not authenticated or validated
 telemetry. Unknown raw notifications remain unknown, even if a command resembles
-the 320W charger's telemetry. Full Type7 authentication would additionally need
-a justified session-key derivation source and the owner's legitimate account
-identity supplied privately. The upstream implementation uses `keydata`; this
-project neither reads nor redistributes that table. Those later stages require
-separate review and explicit instruction.
+the 320W charger's telemetry. This public-key-only command never reads `keydata`
+or accepts account identity. The separate encrypted diagnostic below references
+an operator-supplied table; this repository does not redistribute it.
 
 The stock unknown-device diagnostic path is not used: its
 [UnsupportedDevice.data_parse](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/custom_components/ef_ble/eflib/devices/unsupported.py)
 can call `TimeCommands.async_send_all()` and send UTC/RTC updates. P521's fixed
 `homeassistant` identity, lowercase auth token and `DisplayPropertyUpload`
 mapping also remain specific to its 320W adapter; none are assumed for P511.
+
+## Optional encrypted Type7 diagnostic (offline implementation)
+
+The early public-key-only implementation completed one P511 hardware trial
+on 2026-12-04, with a validated ECDH reply and confirmed native disconnect.
+That evidence does not validate any later stage. The command below is offline:
+
+```sh
+uv sync --python 3.13 --extra type7
+uv run python type7_auth.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
+  --evidence '/path/to/private/scan.jsonl' --upstream '/path/to/pinned/ha-ef-ble'
+```
+
+It verifies the same five codec files plus `connection.py` and `keydata.py` from
+the fixed checkout. It loads the table **from that local checkout in memory**
+and compiles only the verified `_gen_session_key` method from its AST. No
+Connection constructor, lifecycle, package initializer or network account helper
+is imported. No upstream source or table is copied into this repository or
+captures. Keep the upstream Apache-2.0 license and notices with that checkout.
+
+After separate review and a live-test instruction, `--execute-session` enables
+exactly one connection and these three requests, each once:
+
+| Stage | Outbound request | Input required | End condition |
+| --- | --- | --- | --- |
+| ECDH | Simple command `01 00` + ephemeral public key | Fresh local key | Reviewed 43-byte reply and valid curve point |
+| Key-info | Simple command `02` | In-memory ECDH key/IV | Exactly 32 encrypted bytes decrypting to 16-byte sRand + 2-byte seed |
+| Auth-status | Encrypted V3 `21 → 35`, `35:89`, empty payload | In-memory derived session key | CRC-valid, exactly routed V3 `35 → 21`, `35:89` reply |
+
+No account ID is needed for these stages. After the status reply the run stops
+with `auth_status_only`, `authenticated: false`. Status contents are not
+interpreted as a binding state. Unknown layouts are not repaired or retried.
+The source path is
+[Connection._init_ble_session_key and its three stage methods](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/custom_components/ef_ble/eflib/connection.py#L797).
+
+`--execute-session --authenticate-owned-account` additionally prompts through
+`getpass` in an interactive terminal for the existing numeric User ID of the
+account **already bound to this device in the official App**. There is no ID
+argument, environment variable, account API call, password prompt or ID storage.
+An echoing input fallback is refused. Offline mode never prompts, even with the
+authentication flag. Do not use another account, an email, a guessed/default ID,
+or the P521 `homeassistant` exception.
+
+The fourth and final request is encrypted V3 `21 → 35`, `35:86`, using the
+standard uppercase MD5 of the supplied User ID plus the exact evidenced serial.
+It is sent only after status payload `01 00`, the sole status fixture in the
+[pinned upstream auth regression](https://github.com/rabits/ha-ef-ble/blob/fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1/tests/eflib/test_connection_cleanup.py#L276).
+This restriction does not infer what that status means for P511. A changed
+status stops before the identity-dependent request. Only the exact `35:86`
+reply with payload `00` confirms authentication; rejection, unknown reply or
+timeout ends the attempt without retry. Ordinary data never confirms it.
+
+After authentication, receive-only capture lasts `--listen-seconds` (default 5)
+within the overall exchange deadline `--timeout` (default 20, maximum 30).
+This stage does not yet implement hours-long capture. No further requests,
+ACK, time sync, configuration, binding, control or firmware writes are made.
+The prior fingerprint, UUID, per-phase deadlines, capture health checks and
+confirmed CoreBluetooth cleanup remain in force.
+
+Wire notifications are saved in exclusive 0600 UTC JSONL. Keys, IV, sRand, seed,
+User ID and plaintext authentication packets are never logged or saved.
+Decrypted CRC-valid V3 packets outside command set `35` are saved as unknown;
+`02/FE:15` is only flagged as a P521 command candidate, with no field decoding
+or verification. Unrecognized decrypted layouts (including V19/sentinel/XOR)
+retain their original encrypted wire evidence and only plaintext length metadata,
+since they could contain an unrecognized authentication message. No plaintext
+is printed. Saved ciphertext cannot be decrypted later without the deliberately
+unsaved session keys. `authenticated_capture_only` still sets
+`telemetry_available: false` and `app_verified: false`.
+
+For an existing trusted ID, a previous successful setup of this same owned
+account in ha-ef-ble stores `user_id` locally in its config entry and
+`.storage/ef_ble.user_id`; inspect it privately, then enter only the number at
+the terminal prompt. Do not paste credentials or that storage file into a report.
+For obtaining an ID from the official web session, the
+[upstream wiki](https://github.com/rabits/ha-ef-ble/wiki#finding-user-id-manually)
+marks its old login-response recipe obsolete. Firsthand reports in
+[issue #130](https://github.com/rabits/ha-ef-ble/issues/130) describe `user_id` in
+the user's own browser Network request to the official EU endpoint
+`api-burying-point.ecoflow.com/shopify-eu/pages/web/create` (a separate US
+endpoint is also reported). This is a community-reported source, not proof
+that a shop ID matches the iPhone App's device-bound identity. Use only an
+independently trusted existing ID from the correct account/region; otherwise
+stop at the no-account auth-status diagnostic. This CLI does not fetch it or
+ask for a password, and no verified iPhone UI path is claimed.
 
 ## Offline checks
 
