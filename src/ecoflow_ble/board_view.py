@@ -182,7 +182,9 @@ def _recording_duration(seconds):
 def _recording_size(size):
     for scale, unit in ((1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")):
         if size >= scale:
-            value = f"{size / scale:.1f}".rstrip("0").rstrip(".")
+            tenths = (size * 10 + scale // 2) // scale
+            whole, decimal = divmod(tenths, 10)
+            value = f"{whole}.{decimal}" if decimal else str(whole)
             return f"{value} {unit}"
     return f"{size} B"
 

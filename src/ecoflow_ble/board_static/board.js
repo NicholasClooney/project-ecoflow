@@ -120,11 +120,17 @@
       }
       const bytes = snapshot.recording_bytes;
       if (isCount(bytes)) {
-        const units = ["B", "KB", "MB", "GB"];
-        let unit = 0;
-        let size = bytes;
-        while (size >= 1000 && unit < units.length - 1) { size /= 1000; unit += 1; }
-        recordingParts.push(`${unit ? size.toFixed(1).replace(/\.0$/, "") : size} ${units[unit]}`);
+        const count = BigInt(bytes);
+        let size = `${bytes} B`;
+        for (const [scale, unit] of [[1000000000n, "GB"], [1000000n, "MB"], [1000n, "KB"]]) {
+          if (count >= scale) {
+            const tenths = (count * 10n + scale / 2n) / scale;
+            const decimal = tenths % 10n;
+            size = `${tenths / 10n}${decimal ? `.${decimal}` : ""} ${unit}`;
+            break;
+          }
+        }
+        recordingParts.push(size);
       }
     }
     field("recording", recordingParts.join(" · "));

@@ -31,6 +31,32 @@ def browser(actions):
 
 @unittest.skipUnless(NODE, 'Node is required for offline browser execution')
 class RecordingBrowserTests(unittest.TestCase):
+    def test_terminal_and_browser_use_integer_half_up_at_byte_unit_boundaries(self):
+        cases = [
+            (0, '0 B'), (999, '999 B'), (1000, '1 KB'),
+            (1249, '1.2 KB'), (1250, '1.3 KB'), (1251, '1.3 KB'),
+            (999949, '999.9 KB'), (999950, '1000 KB'), (999999, '1000 KB'),
+            (1000000, '1 MB'), (1249999, '1.2 MB'), (1250000, '1.3 MB'),
+            (999949999, '999.9 MB'), (999950000, '1000 MB'), (999999999, '1000 MB'),
+            (1000000000, '1 GB'), (1249999999, '1.2 GB'), (1250000000, '1.3 GB'),
+            (2**53 - 1, '9007199.3 GB'),
+        ]
+        state = BoardState()
+        state.set_connection('connected')
+        state.observe('soc_candidate', {'authenticated': True, 'value': 80}, received_at=10)
+        state.recording = True
+        state.recording_started_at = 10
+        actions = []
+        for size, expected in cases:
+            with self.subTest(size=size):
+                state.recording_bytes = size
+                actions.append({'snapshot': state.snapshot(now=10)})
+                self.assertIn(f'REC on · 00:00 · {expected}',
+                              render_board(state, now=10, width=100, color=False))
+        for result, (size, expected) in zip(browser(actions), cases):
+            with self.subTest(size=size):
+                self.assertEqual(result['recording'], f'REC on · 00:00 · {expected}')
+
     def test_recording_duration_and_decimal_bytes_follow_each_polled_snapshot(self):
         cases = [
             (0, 0, '00:00', '0 B'), (59, 999, '00:59', '999 B'),
