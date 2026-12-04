@@ -317,7 +317,7 @@ def candidate_event(event, data):
 
 async def collect_board(operation, *, state, now=time.monotonic, record=None):
     """Collect one authenticated session independently of any UI, on this loop."""
-    from ecoflow_ble.board_diagnostics import BoardDiagnostics
+    from ecoflow_ble.board_diagnostics import BoardDiagnostics, recordable_observation
     if state.diagnostics is None:
         state.diagnostics = BoardDiagnostics()
     cleanup_unconfirmed = False
@@ -328,7 +328,7 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
             cleanup_unconfirmed = True
             state.set_connection("disconnected")
         if event == "protocol_stage" and data.get("status") == "owned_account_authenticated":
-            state.set_connection("connected")
+            state.set_connection("connected" if data.get("authenticated", True) is True else "disconnected")
         elif event == "phase" and data.get("status") in {"failed", "cancelled"}:
             # The protocol emits this before native cleanup, which may take time.
             state.set_connection("disconnected")
@@ -342,7 +342,9 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
                     and type(observation) is dict and observation.get("authenticated") is True):
                 state.diagnostics.observe(observation, received_at=now())
                 if record is not None:
-                    record(event, observation=observation)
+                    safe = recordable_observation(observation)
+                    if safe is not None:
+                        record(event, observation=safe)
             return
         candidate = candidate_event(event, data)
         if candidate is not None:

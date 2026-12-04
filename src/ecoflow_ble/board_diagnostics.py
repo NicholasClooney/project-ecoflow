@@ -170,10 +170,18 @@ def validate_observation(observation, *, unknown_limit=None):
     return result
 
 
-def diagnostic_record(observation):
-    """Strict, versioned, cropped protobuf evidence; never a raw packet capture."""
+def recordable_observation(observation):
+    """Rebuild fully validated evidence before crossing any recording boundary."""
     safe = validate_observation(observation)
     if safe is None or not safe["recordable"]:
+        return None
+    return safe
+
+
+def diagnostic_record(observation):
+    """Strict, versioned, cropped protobuf evidence; never a raw packet capture."""
+    safe = recordable_observation(observation)
+    if safe is None:
         return None
     fields = []
     for row in safe["retained_fields"]:

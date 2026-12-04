@@ -13,6 +13,7 @@ from pathlib import Path
 from ecoflow_ble.board import Terminal, collect_board, main, present
 from ecoflow_ble.board_recording import BoardRecorder, RecordingError
 from ecoflow_ble.board_view import BoardState, render_board
+from ecoflow_ble.capture import Capture
 from ecoflow_ble.display import DISPLAY_ROUTE_TEXT, wire_entries, reviewed_scalar
 from fixtures.display import numeric
 from test_board_web_cli import available_port, evidence_directory, get, unexpected
@@ -33,6 +34,59 @@ def records(path):
 
 
 class CollectorDiagnosticFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_generic_capture_callback_gets_only_fully_validated_rebuilt_recordable_observations(self):
+        with project():
+            state, original = BoardState(), observation()
+            path = Path('captures/generic.jsonl')
+            with Capture(path) as capture:
+                async def operation(emit):
+                    emit('protocol_stage', status='owned_account_authenticated')
+                    invalid = dict(observation(), unknown_fields=[dict(field_number=392, wire_type=2,
+                                   length=8, value='private-marker')])
+                    emit('board_diagnostic', observation=invalid)
+                    # A corrupt tail past the bounded statistics prefix must still
+                    # fail full evidence validation before any generic callback.
+                    emit('board_diagnostic', observation=dict(observation(), length=4096,
+                         unknown_fields=observation()['unknown_fields'] * 128 + invalid['unknown_fields']))
+                    emit('board_diagnostic', observation=dict(observation(), route='unavailable', length=3,
+                         recognized_route=False, parse_failure=True, recordable=False,
+                         retained_fields=[], unknown_fields=[]))
+                    emit('board_diagnostic', observation=original)
+                await collect_board(operation, state=state, now=lambda: 10, record=capture.emit)
+            row, = records(path)
+            self.assertEqual(row['observation'], original)
+            self.assertNotIn('private-marker', path.read_text())
+            self.assertEqual(state.diagnostics.snapshot(now=10)['received'], 3)
+            forwarded = []
+            async def repeat(emit):
+                emit('protocol_stage', status='owned_account_authenticated')
+                emit('board_diagnostic', observation=original)
+            await collect_board(repeat, state=state, now=lambda: 10,
+                                record=lambda event, **data: forwarded.append(data['observation']))
+            original['retained_fields'][0]['encoded_hex'] = 'private-marker'
+            self.assertEqual(forwarded[0]['retained_fields'][0]['encoded_hex'], numeric(262, 73).hex())
+
+    async def test_explicit_non_true_authentication_closes_diagnostic_gate_even_after_success(self):
+        for marker in [False, None, 0, 1, 'true', [], {}]:
+            with self.subTest(marker=marker), project():
+                state = BoardState()
+                with BoardRecorder(state) as recorder:
+                    recorder.start('captures/auth.jsonl')
+                    async def operation(emit):
+                        emit('protocol_stage', status='owned_account_authenticated', authenticated=marker)
+                        self.assertEqual(state.connection, 'disconnected')
+                        emit('board_diagnostic', observation=observation())
+                        emit('protocol_stage', status='owned_account_authenticated', authenticated=True)
+                        emit('board_diagnostic', observation=observation())
+                        emit('protocol_stage', status='owned_account_authenticated', authenticated=marker)
+                        self.assertEqual(state.connection, 'disconnected')
+                        emit('board_diagnostic', observation=observation())
+                        emit('protocol_stage', status='owned_account_authenticated')
+                        emit('board_diagnostic', observation=observation())
+                    await collect_board(operation, state=state, now=lambda: 10, record=recorder.emit)
+                self.assertEqual(len(records(Path('captures/auth.jsonl'))), 2)
+                self.assertEqual(state.diagnostics.snapshot(now=10)['received'], 2)
+
     async def test_only_current_authenticated_observations_reach_statistics_and_private_recording(self):
         with project():
             state = BoardState()
