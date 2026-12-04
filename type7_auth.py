@@ -13,9 +13,10 @@ import warnings
 from types import SimpleNamespace
 
 from capture import Capture, default_path, positive_seconds, utc_now
+from discovery import phase
 from display import candidate_power
 from soc import candidate_soc
-from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run
+from type7 import ReplyFrames, identity_from_capture, reject_wire_debug_logging, run, run_discovery
 from upstream import UPSTREAM_COMMIT, load_session_primitives
 
 
@@ -62,7 +63,8 @@ def strict_packet(raw, codecs):
 
 
 async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=None,
-                            listen_seconds=5, generate=None, now=utc_now):
+                            listen_seconds=5, generate=None, now=utc_now,
+                            phase_seconds=20, phase_timeout=asyncio.timeout):
     """Three fixed writes without identity, four with explicit owned identity.
 
     Authentication succeeds ONLY on the matching 35:86 response with payload 00.
@@ -186,28 +188,32 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                 # AFTER this reply may become candidates once auth is validated.
                 return found[0][1], [raw for raw, _ in batch[found[0][0] + 1:]]
 
-    await send("public_key")
-    reply = await simple_reply(1)
-    if len(reply) != 43 or reply[1:3] != b"\x00\x00":
-        raise ValueError("Unreviewed public-key reply")
-    encryption = peer(reply[3:])
-    emit("protocol_stage", status="ecdh_reply_validated", authenticated=False)
+    async with phase("public_key", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
+        await send("public_key")
+        reply = await simple_reply(1)
+        if len(reply) != 43 or reply[1:3] != b"\x00\x00":
+            raise ValueError("Unreviewed public-key reply")
+        encryption = peer(reply[3:])
+        emit("protocol_stage", status="ecdh_reply_validated", authenticated=False)
 
-    await send("key_info")
-    reply = await simple_reply(2)
-    if len(reply) != 33:
-        raise ValueError("Unreviewed key-info ciphertext layout")
-    info = await encryption.decrypt(reply[1:])
-    if len(info) != 18:
-        raise ValueError("Unreviewed key-info plaintext layout")
-    key = await codecs.derive(info[16:18], info[:16])
-    encryption = codecs.encryption(key, encryption.iv)
-    emit("protocol_stage", status="session_key_derived", authenticated=False, secrets_saved=False)
+    async with phase("key_info", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
+        await send("key_info")
+        reply = await simple_reply(2)
+        if len(reply) != 33:
+            raise ValueError("Unreviewed key-info ciphertext layout")
+        info = await encryption.decrypt(reply[1:])
+        if len(info) != 18:
+            raise ValueError("Unreviewed key-info plaintext layout")
+        key = await codecs.derive(info[16:18], info[:16])
+        encryption = codecs.encryption(key, encryption.iv)
+        emit("protocol_stage", status="session_key_derived", authenticated=False, secrets_saved=False)
 
-    await send("auth_status")
-    status, _ = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
-    emit("protocol_stage", status="auth_status_observed", authenticated=False,
-         bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
+    async with phase("auth_status", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
+        await send("auth_status")
+        status, _ = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
+        emit("protocol_stage", status="auth_status_observed", authenticated=False,
+             bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
+
     if user_id is None:
         return dict(status="auth_status_only", authenticated=False)
 
@@ -219,23 +225,21 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     # parser through receive-only capture. A following frame can start in the
     # notification containing the auth reply and finish in a later notification.
     frames = ReplyFrames(codecs.crc16, frame_type=0x10)
-    await send("owned_account_auth")
-    auth_reply, following = await command_reply(0x86, frames)
-    if auth_reply != b"\x00":
-        raise PermissionError("Device rejected or did not recognize the owned identity")
-    authenticated = True
-    emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
+    async with phase("owned_account_auth", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
+        await send("owned_account_auth")
+        auth_reply, following = await command_reply(0x86, frames)
+        if auth_reply != b"\x00":
+            raise PermissionError("Device rejected or did not recognize the owned identity")
+        authenticated = True
+        emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
+
     for raw in following:
         record_candidates(raw)
 
-    deadline = asyncio.timeout(listen_seconds)
-    try:
-        async with deadline:
-            while True:
-                await packets(frames)
-    except TimeoutError:
-        if not deadline.expired():
-            raise
+    async with phase("receive_only", seconds=listen_seconds, emit=emit,
+                     timeout=phase_timeout, deadline_is_completion=True):
+        while True:
+            await packets(frames)
     return dict(status="authenticated_capture_only", authenticated=True, soc_candidates=soc_candidates,
                 power_candidates=power_candidates)
 
@@ -246,25 +250,28 @@ def main():
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--upstream", required=True, help=f"Operator checkout at {UPSTREAM_COMMIT}")
     parser.add_argument("--execute-session", action="store_true", help="Explicit live mode; stop after auth-status by default")
+    parser.add_argument("--execute-discovery", action="store_true", help="Scan selected evidence identity only; no connection or account prompt")
     parser.add_argument("--authenticate-owned-account", action="store_true", help="Prompt locally for your existing device-bound User ID")
-    parser.add_argument("--timeout", type=positive_seconds, default=20, help="Per-phase outer deadline, maximum 30 seconds")
+    parser.add_argument("--timeout", type=positive_seconds, default=20, help="Independent ready/start/discovery/connect/subscribe/handshake-stage budget, maximum 30 seconds")
     parser.add_argument("--listen-seconds", type=positive_seconds, default=5, help="Receive-only window after explicit authentication")
     parser.add_argument("--output")
     args = parser.parse_args()
-    if args.timeout > 30 or args.listen_seconds >= args.timeout:
-        parser.error("Use timeout <=30 and listen-seconds < timeout")
+    if args.execute_discovery and (args.execute_session or args.authenticate_owned_account):
+        parser.error("--execute-discovery cannot be combined with session/authentication")
+    if args.timeout > 30 or args.listen_seconds > 30:
+        parser.error("Use timeout <=30 and listen-seconds <=30 (independent budgets)")
     try:
         expected = identity_from_capture(args.evidence, args.device)
         codecs = load_session_primitives(args.upstream)
         import ecdsa  # noqa: F401
-        if not args.execute_session:
+        if not (args.execute_session or args.execute_discovery):
             print("Offline session primitives validated; no identity prompt, Bluetooth or account network access.")
             return
         reject_wire_debug_logging()
         user_id = private_user_id() if args.authenticate_owned_account else None
         async def driver(**kwargs):
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
-                                           listen_seconds=args.listen_seconds, **kwargs)
+                                           listen_seconds=args.listen_seconds, phase_seconds=args.timeout, **kwargs)
         path = args.output or default_path("type7-session")
         candidate_count = 0
         power_count = 0
@@ -272,7 +279,15 @@ def main():
             def emit(event, **fields):
                 nonlocal candidate_count, power_count
                 row = log.emit(event, **fields)
-                if event == "soc_candidate":
+                if event == "phase":
+                    duration = f" ({fields['duration_s']:.3f}s)" if "duration_s" in fields else ""
+                    print(f"{fields['phase']}: {fields['status']}{duration}", file=sys.stderr, flush=True)
+                elif event == "discovery_summary":
+                    print(f"Discovery: advertisements={fields['advertisements']} "
+                          f"selected={fields['selected_advertisements']} "
+                          f"name_seen={fields['selected_name_seen']} matched={fields['identity_matched']}",
+                          file=sys.stderr, flush=True)
+                elif event == "soc_candidate":
                     candidate_count += 1
                     print(f"{row['timestamp_utc']} candidate/unverified cms_batt_soc={fields['value']:g}%", flush=True)
                 elif event == "power_candidate":
@@ -286,9 +301,12 @@ def main():
             recorder = SimpleNamespace(emit=emit)
             print(f"Private evidence: {path}", file=sys.stderr)
             try:
-                asyncio.run(run(args, expected, codecs, recorder, driver=driver,
-                                write_limit=4 if user_id is not None else 3,
-                                mode="p511_type7_encrypted_diagnostic"))
+                if args.execute_discovery:
+                    asyncio.run(run_discovery(args, expected, recorder))
+                else:
+                    asyncio.run(run(args, expected, codecs, recorder, driver=driver,
+                                    write_limit=4 if user_id is not None else 3,
+                                    mode="p511_type7_encrypted_diagnostic", driver_owns_timeout=True))
             except KeyboardInterrupt:
                 log.emit("session_end", status="interrupted", authenticated=False)
                 raise SystemExit(130)
@@ -296,7 +314,10 @@ def main():
                 log.emit("error", error_type=type(exc).__name__, authenticated=False)
                 print(f"Session stopped ({type(exc).__name__}); no telemetry validation.", file=sys.stderr)
                 raise SystemExit(1)
-        print(f"Bounded diagnostic completed; SOC candidates: {candidate_count}; power candidate frames: {power_count}. Telemetry remains unverified.")
+        if args.execute_discovery:
+            print("Selected target rediscovered and scan stopped; no connection or authentication.")
+        else:
+            print(f"Bounded diagnostic completed; SOC candidates: {candidate_count}; power candidate frames: {power_count}. Telemetry remains unverified.")
     except (OSError, ValueError, ImportError, EOFError, getpass.GetPassWarning):
         parser.exit(1, "Private preflight failed; check local evidence, dependencies, logging configuration and identity input.\n")
 

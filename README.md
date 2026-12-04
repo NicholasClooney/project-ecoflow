@@ -182,10 +182,12 @@ The status/curve restriction is conservative and has not been tested on the bank
 
 The run stops after validating the reply. There is **no** key-info request,
 user-ID authentication, automatic time sync/ACK, configuration, binding, port
-control or firmware message. Discovery (including scanner startup/authorization
-and exit), connection and exchange each have an outer `--timeout` deadline
-(maximum 30 seconds), plus a five-second native disconnect deadline. Async
-deadlines depend on the event loop and backend honoring cancellation.
+control or firmware message. CoreBluetooth readiness, scan start, target
+advertisement, connection, subscription and exchange each get an independent
+`--timeout` deadline (maximum 30 seconds). Scan stop and native disconnect each
+have a separate five-second cleanup deadline. Async deadlines depend on the
+event loop and backend honoring cancellation; synchronous scanner construction
+is timed and reported but cannot be preempted by asyncio.
 
 Live Type7 is limited to macOS with the reviewed Bleak 3.1.0 backend. Its public
 `disconnect()` skips pending connections, so this adapter uses the existing
@@ -198,6 +200,11 @@ timeout or first Ctrl-C follows the same bounded cleanup, without reconnecting.
 means cleanup failed or exceeded its deadline and the attempt failed. A forced
 process kill cannot guarantee cleanup. This private-backend integration requires
 fresh review before changing Bleak versions.
+
+Discovery retains the scanner before starting it, so cancellation during start
+also stops the native scan. `scan_cleanup: native_stopped` requires
+`isScanning() == false`; `unconfirmed` fails the attempt and prevents connection.
+The callback is removed even if stop fails. There are no automatic retries.
 
 Capture errors are checked before sending and after cleanup, including callbacks
 already queued on the event loop. Subscription-time recording failure prevents
@@ -275,8 +282,10 @@ status stops before the identity-dependent request. Only the exact `35:86`
 reply with payload `00` confirms authentication; rejection, unknown reply or
 timeout ends the attempt without retry. Ordinary data never confirms it.
 
-After authentication, receive-only capture lasts `--listen-seconds` (default 5)
-within the overall exchange deadline `--timeout` (default 20, maximum 30).
+Each of the four handshake stages has its own `--timeout` budget (default 20,
+maximum 30). After authentication, receive-only capture has a separate
+`--listen-seconds` budget (default 5, maximum 30), starting after the matching
+successful authentication reply. Handshake time does not consume this window.
 This stage does not yet implement hours-long capture. No further requests,
 ACK, time sync, configuration, binding, control or firmware writes are made.
 The prior fingerprint, UUID, per-phase deadlines, capture health checks and
@@ -531,10 +540,30 @@ uv run python type7_auth.py --device 'EXACT-UUID-FROM-EXISTING-SCAN' \
 The upstream checkout must be the fixed `fb709a6e7f9e9740834d0b9cb8ed1ce285dfeff1`.
 Use the already identified Mac UUID and matching private scan evidence; do not
 search private history for them or substitute another device. The output path
-must be new. The 30-second exchange deadline includes authentication and the
-20-second receive window, so a slow handshake may end the attempt early; do not
-retry automatically. The default five-second window remains unchanged for
-existing callers. No hours-long monitoring is introduced.
+must be new. The 20-second receive window is independent of the 30-second
+budget for each readiness/start/discovery/connection/subscription and each
+handshake stage. These nine budgets plus capture and two five-second cleanups
+sum to 300 seconds in this example, excluding synchronous setup and the hidden
+prompt; this is not a hard wall-clock guarantee. Do not retry automatically.
+The default five-second receive window remains unchanged for existing callers.
+No hours-long monitoring is introduced.
+
+Before an account session, the same entry point can diagnose discovery without
+credentials, a connection or any GATT writes. Use the same device, evidence,
+upstream and timeout options, replace the two execution/authentication flags
+with `--execute-discovery`, and choose another new output path. The flags are
+mutually exclusive. This does not reserve the device for a later session.
+
+Both modes record `phase` start/completion/failure, `budget_s`, monotonic
+`duration_s`, and only the exception type on failure. `scanner_create` has a
+null budget because it is synchronous. Readiness, scanning, first advertisement,
+selected identifier, complete P511 identity match and confirmed scan stop are
+distinct. `discovery_summary` contains aggregate advertisement/selected counts
+and name/identity booleans, without nearby names, UUIDs or manufacturer payloads.
+The encrypted CLI prints the phase and aggregate summary to stderr. A
+`target_advertisement` timeout with advertisements > 0 and selected = 0 means
+the selected target was not observed in that window; it does not identify why
+the target was absent or justify relaxing the identity check.
 
 1. While stopped at the hidden prompt, record fresh official-App SOC, total
    input/output and any displayed per-port W/V/A, each with UTC, device/firmware,

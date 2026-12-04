@@ -188,6 +188,58 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                                        user_id=f.user_id if authenticate else None, listen_seconds=0,
                                        now=lambda: "2026-12-04T16:00:00.123Z")
 
+    async def test_each_handshake_gets_a_fresh_budget_and_sampling_gets_its_full_window(self):
+        f = self.fixture()
+        clock = 0
+        windows = []
+
+        class Deadline:
+            async def __aenter__(self):
+                self.started = clock
+                self.deadline = asyncio.timeout(0 if len(windows) == 5 else None)
+                await self.deadline.__aenter__()
+
+            async def __aexit__(self, *args):
+                if len(windows) < 5:
+                    self_test.assertLessEqual(clock - self.started, windows[-1])
+                return await self.deadline.__aexit__(*args)
+
+            def expired(self):
+                return self.deadline.expired()
+
+        self_test = self
+        def timeout(seconds):
+            windows.append(seconds)
+            return Deadline()
+
+        async def delayed_write(raw):
+            nonlocal clock
+            clock += 29  # Virtual elapsed time; no real sleeps or radio.
+            await f.write(raw)
+
+        result = await encrypted_session(codecs=f.codecs, serial=f.serial, write=delayed_write,
+            receive=f.receive, emit=f.emit, generate=f.generate, user_id=f.user_id,
+            phase_seconds=30, listen_seconds=20, phase_timeout=timeout)
+        self.assertEqual(clock, 116)
+        self.assertEqual(windows, [30, 30, 30, 30, 20])
+        self.assertEqual(result["status"], "authenticated_capture_only")
+        self.assertEqual([r["phase"] for r in f.records if r.get("event") == "phase" and r["status"] == "completed"],
+                         ["public_key", "key_info", "auth_status", "owned_account_auth", "receive_only"])
+
+    async def test_silent_handshake_reports_its_own_stage_and_never_sends_the_next_write(self):
+        for scenario, stage, writes in [("public_silent", "public_key", 1), ("key_silent", "key_info", 2),
+                                        ("wrong_route", "auth_status", 3), ("auth_silent", "owned_account_auth", 4)]:
+            with self.subTest(stage=stage):
+                f = self.fixture(scenario)
+                with self.assertRaises(TimeoutError):
+                    await encrypted_session(codecs=f.codecs, serial=f.serial, write=f.write,
+                        receive=f.receive, emit=f.emit, generate=f.generate, user_id=f.user_id,
+                        phase_timeout=lambda _: asyncio.timeout_at(asyncio.get_running_loop().time() - 1))
+                self.assertEqual(len(f.writes), writes)
+                failed = [r["phase"] for r in f.records if r.get("event") == "phase" and r["status"] == "failed"]
+                self.assertEqual(failed, [stage])
+                self.assertFalse(any(r.get("authenticated") for r in f.records))
+
     async def test_no_identity_path_sends_exactly_three_whitelisted_requests_and_stops_unauthenticated(self):
         f = self.fixture()
         result = await self.operation(f)
@@ -518,7 +570,8 @@ main()
                 evidence = Path(directory) / 'scan.jsonl'
                 evidence.write_text(json.dumps(advertisement_record()) + '\n')
                 output = Path(directory) / 'capture.jsonl'
-                async def offline_run(args, expected, codecs, recorder, *, driver, write_limit, mode):
+                async def offline_run(args, expected, codecs, recorder, *, driver, write_limit, mode, driver_owns_timeout):
+                    self.assertTrue(driver_owns_timeout)
                     self.assertEqual(write_limit, 4)
                     if has_power:
                         raw = display_frame(f.codecs, soc_field(88) + numeric(3, 52.25) + message(852, numeric(1, -0.0)))
@@ -551,3 +604,24 @@ main()
                 self.assertFalse(rows[-1]['app_verified'])
                 self.assertFalse(rows[-1]['telemetry_available'])
                 self.assertEqual(len(f.writes), 4)
+
+    def test_discovery_cli_never_prompts_or_enters_the_session_driver(self):
+        import type7_auth
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "scan.jsonl"
+            evidence.write_text(json.dumps(advertisement_record()) + "\n")
+            output = Path(directory) / "capture.jsonl"
+            async def discover(args, expected, recorder):
+                recorder.emit("session_end", status="target_discovered", authenticated=False)
+            original = type7_auth.run_discovery, type7_auth.run, type7_auth.private_user_id, sys.argv
+            type7_auth.run_discovery, type7_auth.run, type7_auth.private_user_id = discover, unexpected, unexpected
+            sys.argv = ["type7_auth.py", "--device", "SELECTED-ID", "--evidence", str(evidence),
+                        "--upstream", os.environ["ECOFLOW_TEST_UPSTREAM"], "--execute-discovery", "--output", str(output)]
+            terminal = io.StringIO()
+            try:
+                with redirect_stdout(terminal):
+                    type7_auth.main()
+            finally:
+                type7_auth.run_discovery, type7_auth.run, type7_auth.private_user_id, sys.argv = original
+            self.assertIn("no connection or authentication", terminal.getvalue())
+            self.assertEqual(json.loads(output.read_text())["status"], "target_discovered")

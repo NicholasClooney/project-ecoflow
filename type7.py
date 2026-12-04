@@ -10,12 +10,13 @@ import json
 import logging
 import os
 import sys
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 
 from capture import Capture, default_path, positive_seconds
+from discovery import discover_selected, phase
 from probe import inventory
-from scan import advertisement
 from upstream import UPSTREAM_COMMIT, load_codecs
 
 SERVICE = "00000001-0000-1000-8000-00805f9b34fb"
@@ -173,12 +174,15 @@ class Inbox:
 
 
 async def session(expected, log, *, discover, open_client, codecs, generate, timeout,
-                  driver=None, write_limit=1, mode="p511_type7_key_exchange"):
+                  driver=None, write_limit=1, mode="p511_type7_key_exchange",
+                  discovery_owns_timeout=False, driver_owns_timeout=False, phase_seconds=None):
     log.emit("session_start", mode=mode, upstream_commit=UPSTREAM_COMMIT,
              authenticated=False, firmware_source="user_report_6.1.0.1_not_verified")
-    # Bleak's find helper starts its own timer only AFTER scanner.__aenter__.
-    # This outer deadline also covers authorization/ready and scanner teardown.
-    async with timeout():
+    def bounded(name):
+        return (phase(name, seconds=phase_seconds, emit=log.emit)
+                if phase_seconds is not None else timeout())
+
+    async with nullcontext() if discovery_owns_timeout else bounded("discovery"):
         device, fresh = await discover(expected.device_id)
     if parse_identity(fresh) != expected:
         raise ValueError("Fresh advertisement differs from the selected evidence identity")
@@ -191,39 +195,40 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
 
     async with open_client(device, disconnected) as client:
         try:
-            async with timeout():
-                services = inventory(client.services)
-                log.emit("gatt", services=services)
-                write_handle, notify_handle = transport_handles(services)
-                def notification(_, data):
-                    try:
-                        raw = bytes(data)
-                        log.emit("raw", operation="notification", direction="rx", service_uuid=SERVICE,
-                                 characteristic_uuid=NOTIFY, hex=raw.hex(), decoded=False, authenticated=False,
-                                 response_eligible=matching)
-                        if matching:
-                            inbox.feed(raw)
-                    except Exception as exc:
-                        inbox.fail(exc)
+            services = inventory(client.services)
+            log.emit("gatt", services=services)
+            write_handle, notify_handle = transport_handles(services)
+            def notification(_, data):
+                try:
+                    raw = bytes(data)
+                    log.emit("raw", operation="notification", direction="rx", service_uuid=SERVICE,
+                             characteristic_uuid=NOTIFY, hex=raw.hex(), decoded=False, authenticated=False,
+                             response_eligible=matching)
+                    if matching:
+                        inbox.feed(raw)
+                except Exception as exc:
+                    inbox.fail(exc)
 
+            async with bounded("subscribe"):
                 await client.start_notify(notify_handle, notification)
+            inbox.check()
+            sent = 0
+            async def write_once(raw):
+                nonlocal sent, matching
+                if sent >= write_limit:
+                    raise RuntimeError("Protocol write budget exceeded")
                 inbox.check()
-                sent = 0
-                async def write_once(raw):
-                    nonlocal sent, matching
-                    if sent >= write_limit:
-                        raise RuntimeError("Protocol write budget exceeded")
-                    inbox.check()
-                    sent += 1
-                    # Older stages cannot satisfy a newly sent request.
-                    while not inbox.queue.empty():
-                        inbox.queue.get_nowait()
-                    # No await between opening this window and invoking the write.
-                    # A peer may reply before the with-response write completes.
-                    matching = True
-                    await client.write_gatt_char(write_handle, raw, response=True)
-                    inbox.check()
+                sent += 1
+                # Older stages cannot satisfy a newly sent request.
+                while not inbox.queue.empty():
+                    inbox.queue.get_nowait()
+                # No await between opening this window and invoking the write.
+                # A peer may reply before the with-response write completes.
+                matching = True
+                await client.write_gatt_char(write_handle, raw, response=True)
+                inbox.check()
 
+            async with nullcontext() if driver_owns_timeout else bounded("protocol"):
                 if driver is None:
                     await exchange_only(encode=codecs.encode, crc16=codecs.crc16, generate=generate,
                                         write=write_once, receive=inbox.receive, emit=log.emit)
@@ -256,7 +261,7 @@ async def finish_cleanup(cleanup):
 
 @asynccontextmanager
 async def corebluetooth_client(device, disconnected, *, make_client, seconds, emit,
-                               cleanup_seconds=5):
+                               cleanup_seconds=5, now=time.monotonic):
     """Bleak 3.1.0 only: terminate pending native connections as well as connected ones.
 
     The public disconnect() skips Connecting. Use its reviewed manager's native
@@ -271,6 +276,7 @@ async def corebluetooth_client(device, disconnected, *, make_client, seconds, em
         raise RuntimeError("Expected a rediscovered CoreBluetooth peripheral")
 
     async def cleanup():
+        started = now()
         try:
             async with asyncio.timeout(cleanup_seconds):
                 # CBPeripheralStateDisconnected == 0. Unlike public disconnect,
@@ -279,15 +285,18 @@ async def corebluetooth_client(device, disconnected, *, make_client, seconds, em
                     await manager.disconnect(peripheral)
                 if peripheral.state() != 0:
                     raise ConnectionError("Native disconnect was not confirmed")
-            emit("connection_cleanup", status="native_disconnected")
+            emit("connection_cleanup", status="native_disconnected",
+                 duration_s=round(now() - started, 6), budget_s=cleanup_seconds)
         except BaseException:
-            emit("connection_cleanup", status="unconfirmed")
+            emit("connection_cleanup", status="unconfirmed",
+                 duration_s=round(now() - started, 6), budget_s=cleanup_seconds)
             raise
 
     try:
         # Match Bleak's internal timeout; cancellation races are handled by the
         # native cleanup below. wait_for settles the connect task before finally.
-        await asyncio.wait_for(client.connect(), seconds)
+        async with phase("connect", seconds=seconds, emit=emit):
+            await asyncio.wait_for(client.connect(), seconds)
         yield client
     finally:
         await finish_cleanup(cleanup)
@@ -310,25 +319,31 @@ def reject_wire_debug_logging():
         raise ValueError("Disable Bleak DEBUG logging before running a Type7 diagnostic")
 
 
-async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
-              mode="p511_type7_key_exchange"):
+def reviewed_bleak():
     reject_wire_debug_logging()
     from importlib.metadata import version
     if sys.platform != "darwin" or version("bleak") != "3.1.0":
         raise RuntimeError("Live Type7 requires the reviewed macOS Bleak 3.1.0 backend")
     from bleak import BleakClient, BleakScanner
+    return BleakClient, BleakScanner
+
+
+async def run_discovery(args, expected, log):
+    """Explicit scan-only path: no client, account identity or protocol writes."""
+    _, scanner = reviewed_bleak()
+    log.emit("session_start", mode="p511_discovery_only", authenticated=False)
+    await discover_selected(expected, make_scanner=scanner, seconds=args.timeout, emit=log.emit)
+    log.emit("session_end", status="target_discovered", authenticated=False,
+             telemetry_available=False, app_verified=False)
+
+
+async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
+              mode="p511_type7_key_exchange", driver_owns_timeout=False):
+    BleakClient, BleakScanner = reviewed_bleak()
 
     async def discover(identifier):
-        found = {}
-        def selected(device, data):
-            if device.address.casefold() != identifier:
-                return False
-            found["record"] = advertisement(device, data)
-            return data.local_name == TARGET_NAME
-        device = await BleakScanner.find_device_by_filter(selected, timeout=args.timeout)
-        if device is None:
-            raise ConnectionError("Selected candidate was not rediscovered with its expected name")
-        return device, found["record"]
+        return await discover_selected(expected, make_scanner=BleakScanner,
+                                       seconds=args.timeout, emit=log.emit)
 
     def open_client(device, disconnected):
         return corebluetooth_client(device, disconnected, make_client=BleakClient,
@@ -336,7 +351,9 @@ async def run(args, expected, codecs, log, *, driver=None, write_limit=1,
 
     await session(expected, log, discover=discover, open_client=open_client, codecs=codecs,
                   generate=generate_exchange, timeout=lambda: asyncio.timeout(args.timeout),
-                  driver=driver, write_limit=write_limit, mode=mode)
+                  driver=driver, write_limit=write_limit, mode=mode,
+                  discovery_owns_timeout=True, driver_owns_timeout=driver_owns_timeout,
+                  phase_seconds=args.timeout)
 
 
 def main():
