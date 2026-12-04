@@ -341,7 +341,12 @@ original hash, this launcher replaces that result renderer **only in the local
 copy**: successful IDs must be ASCII digit strings and are assigned using
 `textContent`; errors use a fixed message, never raw server details. The local
 transformation also removes the result-template interpolation calls and clears
-the password input before invoking the login function. The password still exists
+the password input before invoking the login function. Login exceptions, including
+unsupported password encoding before a request, show the same fixed error and
+restore the submit button. Upstream password encoding and request behavior are
+unchanged. The local region hint directs failures back to the official App;
+it does not suggest changing hosts based on hidden server error details.
+The password still exists
 in browser memory for that request; clearing the field is not memory erasure.
 Unexpected replacement counts or a remaining `innerHTML` sink stop the launcher.
 The final local file differs from the upstream hash by these reviewed changes;

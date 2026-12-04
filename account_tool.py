@@ -49,6 +49,20 @@ def harden_page(page: bytes) -> bytes:
          "showResult(false);"),
         (r"(?=const loginResult = await ecoflowLogin\()",
          "document.getElementById('password').value = '';\n            "),
+        (r"const loginResult = await ecoflowLogin\(([^;]+)\);\s*setLoading\(false\);",
+         """let loginResult;
+            try {
+                loginResult = await ecoflowLogin(email, password, region);
+            } catch {
+                showResult(false);
+                return;
+            } finally {
+                setLoading(false);
+            }"""),
+        (r'(?<=class="field-hint">)[^<]*(?=<)',
+         "Use the region of the account bound in the official App. Auto sends "
+         "email logins to api.ecoflow.com; api-cn requires a phone number. "
+         "If unsure or login fails, stop and confirm details in the official App."),
     )
     for pattern, replacement in replacements:
         source, count = re.subn(pattern, lambda _: replacement, source, flags=re.DOTALL)

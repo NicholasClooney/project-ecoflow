@@ -4,8 +4,10 @@ import hashlib
 from contextlib import redirect_stdout
 from http.client import IncompleteRead
 import io
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,57 @@ def unchanged(page):
 
 
 class AccountToolFlowTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("ECOFLOW_TEST_ACCOUNT_SOURCE") and shutil.which("node"),
+                         "Needs audited local HTML and Node for the offline form flow")
+    def test_non_latin1_password_restores_form_without_a_network_request(self):
+        original = Path(os.environ["ECOFLOW_TEST_ACCOUNT_SOURCE"]).read_bytes()
+        with tempfile.TemporaryDirectory() as root:
+            path = prepare_and_open(lambda: original, lambda _: None, temp_root=root)
+            page = path.read_text()
+        scripts = re.findall(r"<script>(.*?)</script>", page, re.DOTALL)
+        self.assertEqual(len(scripts), 1)
+        self.assertNotIn("try selecting the host explicitly", page)
+        # Run the actual local submit handler only against a synthetic DOM and
+        # blocked network capability. These are benign inputs, not credentials.
+        program = """
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const elements = new Map();
+function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+        value: '', style: {}, disabled: false, className: '', textContent: '',
+        events: {}, classList: {add() {}, remove() {}}, focus() {},
+        addEventListener(name, callback) { this.events[name] = callback; },
+        set innerHTML(value) { throw new Error('HTML parsing forbidden'); }
+    });
+    return elements.get(id);
+}
+let requests = 0;
+const context = {
+    document: {getElementById: element,
+        documentElement: {setAttribute() {}, getAttribute() { return 'dark'; }}},
+    localStorage: {getItem() { return null; }, setItem() {}},
+    btoa,
+    fetch() { requests++; throw new Error('Network forbidden in this test'); }
+};
+""" + "vm.runInNewContext(" + json.dumps(scripts[0]) + ", context);\n" + """
+element('email').value = 'synthetic@example.invalid';
+element('password').value = 'synthetic-密码';
+element('region').value = 'auto';
+(async () => {
+    await element('loginForm').events.submit({preventDefault() {}});
+    assert.equal(requests, 0);
+    assert.equal(element('password').value, '');
+    assert.equal(element('loginBtn').disabled, false);
+    assert.equal(element('spinner').style.display, 'none');
+    assert.equal(element('result').style.display, 'block');
+    assert.equal(element('result').className, 'result error');
+    assert.equal(element('resultContent').textContent,
+        'Login failed or invalid account ID. Check your account in the official App.');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run([shutil.which("node"), "-e", program], check=True, capture_output=True)
+
     @unittest.skipUnless(os.environ.get("ECOFLOW_TEST_ACCOUNT_SOURCE"),
                          "Set ECOFLOW_TEST_ACCOUNT_SOURCE to the audited local HTML")
     def test_pinned_external_source_is_verified_then_hardened_before_opening(self):
