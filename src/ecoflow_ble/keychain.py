@@ -4,7 +4,7 @@ import ctypes as C
 import sys
 from contextlib import contextmanager
 
-SERVICE = "private-keychain-service-redacted"
+SERVICE = "io.ecoflow-ble.board"
 ACCOUNT = "owned-account-user-id"
 
 

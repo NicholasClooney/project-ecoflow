@@ -4,7 +4,7 @@ import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-from ecoflow_ble.keychain import ACCOUNT, SERVICE, KeychainError, MacKeychain, acquire_identity, check_status
+from ecoflow_ble.keychain import ACCOUNT, KeychainError, MacKeychain, acquire_identity, check_status
 
 
 def unexpected(*args, **kwargs):
@@ -73,7 +73,7 @@ class NativeAdapterFlows(unittest.TestCase):
     def test_only_missing_item_returns_none_and_queries_use_fixed_namespace(self):
         adapter, requests = self.boundary()
         self.assertIsNone(adapter.read())
-        self.assertEqual(requests[0][1]["kSecAttrService"], SERVICE)
+        self.assertEqual(requests[0][1]["kSecAttrService"], "io.ecoflow-ble.board")
         self.assertEqual(requests[0][1]["kSecAttrAccount"], ACCOUNT)
         for status in [-128, -25293, -25308, -25291]:
             with self.subTest(status=status), self.assertRaises(KeychainError):

@@ -109,8 +109,10 @@ or explicitly opening the verified local community account tool. Sign in only
 in your browser, then return to the hidden terminal prompt. The CLI never
 accepts email/password or reads browser data. Noninteractive missing identities
 exit with guidance; Keychain denials never trigger setup. The validated numeric
-ID is stored in macOS Keychain, service `private-keychain-service-redacted`, account
-`owned-account-user-id`. Use `--clear-id` or `--replace-id` to manage that item
+ID is stored in macOS Keychain, service `io.ecoflow-ble.board`, account
+`owned-account-user-id`. This public build uses a new Keychain namespace, so
+existing local users may need to enter their ID once through the normal first-use
+flow. Use `--clear-id` or `--replace-id` to manage that item
 and exit; `--temporary-id` prompts without accessing Keychain. Real Keychain
 authorization is verified on your first use. `--output captures/NEW.jsonl`
 optionally records private allowlisted candidates; IDs and keys are excluded.
