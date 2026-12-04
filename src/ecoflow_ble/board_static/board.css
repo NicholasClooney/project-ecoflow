@@ -148,3 +148,5 @@ dd { overflow-wrap: anywhere; text-align: right; }
   .board[data-freshness="live"] .status::before,
   #recording[data-recording="on"]::before { animation: none; }
 }
+
+.board-tools { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }

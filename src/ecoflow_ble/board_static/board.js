@@ -17,6 +17,69 @@
     } catch { /* The current page still works when browser storage is unavailable. */ }
   });
 
+  const languageControl = document.getElementById("language");
+  const languageKey = "ecoflow-board-language";
+  const english = {
+  "RAPID Pro · 电源面板": "RAPID Pro · Power board",
+  "电源实时面板": "Live power board",
+  "DEMO · 示例": "DEMO · Sample data",
+  "正在获取快照；未知值显示为 —。": "Fetching snapshot; unknown values appear as —.",
+  "电池与总功率": "Battery and total power",
+  "电量": "Battery",
+  "电池温度": "Battery temperature",
+  "电池状态": "Battery state",
+  "充电上限": "Charge limit",
+  "总输入": "Total input",
+  "总输出": "Total output",
+  "USB-C 端口": "USB-C ports",
+  "Session · 本次运行": "Session",
+  "Monitored · 累计监测": "Monitored",
+  "连接": "Connection",
+  "记录": "Recording",
+  "数据年龄": "Sample age",
+  "快照更新": "Snapshot updated",
+  "每秒刷新 · 只读监测": "Refreshes every second · Read-only monitoring",
+  "主题": "Theme",
+  "语言": "Language",
+  "跟随系统": "System",
+  "浅色": "Light",
+  "深色": "Dark",
+  "请启用 JavaScript 以获取实时数据。": "Enable JavaScript to receive live data.",
+  "电压": "Voltage",
+  "电流": "Current",
+  "↓ 输入": "↓ Input",
+  "↑ 输出": "↑ Output",
+  "空闲": "Idle",
+  "放电": "Discharging",
+  "充电": "Charging",
+  "未知状态": "Unknown state",
+  "已连接": "Connected",
+  "连接中": "Connecting",
+  "未连接": "Disconnected",
+  "正在接收数据；未知值显示为 —。": "Receiving data; unknown values appear as —.",
+  "数据已过期；下方保留值不是实时读数。": "Data is stale; retained values below are not live readings.",
+  "等待设备数据；未知值显示为 —。": "Waiting for device data; unknown values appear as —.",
+  "设备已离线；下方保留值不是实时读数。": "Device is offline; retained values below are not live readings.",
+  "快照请求超时；下方保留值不是实时读数。": "Snapshot request timed out; retained values below are not live readings.",
+  "快照连接中断或数据无效；下方保留值不是实时读数。": "Snapshot connection interrupted or invalid data; retained values below are not live readings.",
+  "浏览器网络已断开；下方保留值不是实时读数。": "Browser is offline; retained values below are not live readings.",
+  "原码": "Code",
+  "秒": "s"
+};
+  let language = "zh-CN";
+  try { language = localStorage.getItem(languageKey) === "en" ? "en" : "zh-CN"; } catch {}
+  const t = (text) => language === "en" ? (english[text] || text) : text;
+  function applyLanguage() {
+    document.documentElement.lang = language;
+    languageControl.value = language;
+    document.querySelectorAll("[data-i18n]").forEach((element) => {
+      element.textContent = t(element.dataset.i18n);
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach((element) => {
+      element.setAttribute("aria-label", t(element.dataset.i18nAria));
+    });
+  }
+
   const UNKNOWN = "—";
   const POLL_MS = 1000;
   const TIMEOUT_MS = 1500;
@@ -60,8 +123,8 @@
     element.id = port;
     element.innerHTML = `<header><h3>${port}</h3><span class="direction" id="${port}-direction">—</span></header>
       <p class="watts"><span id="${port}-watts">—</span><span class="unit">W</span></p>
-      <dl><div><dt>电压</dt><dd><span id="${port}-volts">—</span> V</dd></div>
-      <div><dt>电流</dt><dd><span id="${port}-amps">—</span> A</dd></div></dl>`;
+      <dl><div><dt data-i18n="电压">电压</dt><dd><span id="${port}-volts">—</span> V</dd></div>
+      <div><dt data-i18n="电流">电流</dt><dd><span id="${port}-amps">—</span> A</dd></div></dl>`;
     document.getElementById("ports").append(element);
   }
 
@@ -91,13 +154,13 @@
       const value = record(record(data.ports)[port]);
       const direction = Object.hasOwn(directions, value.direction) ? value.direction : "unknown";
       document.getElementById(port).dataset.direction = direction;
-      field(`${port}-direction`, directions[direction] || UNKNOWN);
+      field(`${port}-direction`, t(directions[direction] || UNKNOWN));
       field(`${port}-watts`, number(isNumber(value.watts) ? Math.abs(value.watts) : null));
       field(`${port}-volts`, number(value.volts));
       field(`${port}-amps`, number(value.amps, 2));
     }
-    field("connection", { connected: "已连接", connecting: "连接中", disconnected: "未连接" }[data.connection] || UNKNOWN);
-    field("updated", new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+    field("connection", t({ connected: "已连接", connecting: "连接中", disconnected: "未连接" }[data.connection] || UNKNOWN));
+    field("updated", new Date(receivedAt || Date.now()).toLocaleTimeString(language, { hour12: false }));
   }
 
   function renderStatus() {
@@ -112,9 +175,9 @@
     field("temperature", freshness === "live" ? number(record(snapshot?.battery).temperature_c, 0) : UNKNOWN);
     const status = transportError ? "Disconnected" : freshness === "stale" && age !== null ? `Stale · ${Math.floor(age)}s` : labels[freshness];
     field("freshness", status);
-    field("notice", transportError || messages[freshness]);
+    field("notice", t(transportError || messages[freshness]));
     document.getElementById("sample-age-row").hidden = freshness === "live";
-    field("sample-age", age === null || freshness === "live" ? UNKNOWN : `${Math.floor(age)} 秒`);
+    field("sample-age", age === null || freshness === "live" ? UNKNOWN : `${Math.floor(age)} ${t("秒")}`);
     field("session-elapsed", duration(snapshot?.session_elapsed_seconds));
     field("monitored-total", duration(snapshot?.monitored_total_seconds));
     const recordingKnown = freshness === "live" && typeof snapshot.recording === "boolean";
@@ -147,7 +210,7 @@
     discharge += ` · Total ${duration(snapshot?.discharge_total_seconds)}`;
     field("discharge-summary", discharge);
     const state = freshness === "live" ? ({ 0: "空闲", 1: "放电", 2: "充电" }[code] || "未知状态") : labels[freshness];
-    field("battery-state", Number.isInteger(code) ? `${state} · 原码 ${code}` : UNKNOWN);
+    field("battery-state", Number.isInteger(code) ? `${t(state)} · ${t("原码")} ${code}` : UNKNOWN);
   }
 
   async function poll() {
@@ -189,5 +252,13 @@
   // Reassess immediately after a suspended/background tab resumes.
   document.addEventListener("visibilitychange", renderStatus);
   setInterval(renderStatus, 250);
+  applyLanguage();
+  languageControl.addEventListener("change", () => {
+    language = languageControl.value === "en" ? "en" : "zh-CN";
+    try { localStorage.setItem(languageKey, language); } catch {}
+    applyLanguage();
+    if (snapshot) renderValues(snapshot);
+    renderStatus();
+  });
   poll();
 })();

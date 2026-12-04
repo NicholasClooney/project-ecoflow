@@ -4,60 +4,69 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>RAPID Pro · 电源面板</title>
+  <title data-i18n="RAPID Pro · 电源面板">RAPID Pro · 电源面板</title>
   <link rel="stylesheet" href="./board.css">
   <script src="./board.js" defer></script>
 </head>
 <body>
   <main class="board" data-freshness="waiting">
+    <div class="board-tools">
+      <label class="theme-control" for="language"><span data-i18n="语言">语言</span>
+        <select id="language" name="language">
+          <option value="zh-CN">中文</option>
+          <option value="en">English</option>
+        </select>
+      </label>
+        <label class="theme-control" for="theme"><span data-i18n="主题">主题</span>
+          <select id="theme" name="theme">
+            <option value="system" data-i18n="跟随系统">跟随系统</option>
+            <option value="light" data-i18n="浅色">浅色</option>
+            <option value="dark" data-i18n="深色">深色</option>
+          </select>
+        </label>
+    </div>
     <header class="heading">
-      <div><h1>RAPID Pro</h1><p>电源实时面板</p></div>
-      <span id="demo" class="demo" hidden>DEMO · 示例</span>
+      <div><h1>RAPID Pro</h1><p data-i18n="电源实时面板">电源实时面板</p></div>
+      <span id="demo" class="demo" hidden data-i18n="DEMO · 示例">DEMO · 示例</span>
       <span id="freshness" class="status" role="status">Waiting</span>
     </header>
-    <p id="notice" class="notice">正在获取快照；未知值显示为 —。</p>
-    <section class="overview" aria-label="电池与总功率">
+    <p id="notice" class="notice" data-i18n="正在获取快照；未知值显示为 —。">正在获取快照；未知值显示为 —。</p>
+    <section class="overview" aria-label="电池与总功率" data-i18n-aria="电池与总功率">
       <div class="battery">
-        <h2>电量</h2>
+        <h2 data-i18n="电量">电量</h2>
         <p class="soc"><span id="soc">—</span><span class="unit">%</span></p>
         <div class="battery-track" aria-hidden="true"><div id="battery-fill"></div></div>
         <dl class="battery-details">
-          <div><dt>电池温度</dt><dd><span id="temperature">—</span>°C</dd></div>
-          <div><dt>电池状态</dt><dd id="battery-state">—</dd></div>
-          <div><dt>充电上限</dt><dd><span id="charge-limit">—</span> %</dd></div>
+          <div><dt data-i18n="电池温度">电池温度</dt><dd><span id="temperature">—</span>°C</dd></div>
+          <div><dt data-i18n="电池状态">电池状态</dt><dd id="battery-state">—</dd></div>
+          <div><dt data-i18n="充电上限">充电上限</dt><dd><span id="charge-limit">—</span> %</dd></div>
         </dl>
       </div>
       <div class="totals">
-        <div class="total input"><h2>总输入</h2><p><span id="total-input">—</span><span class="unit">W</span></p></div>
-        <div class="total output"><h2>总输出</h2><p><span id="total-output">—</span><span class="unit">W</span></p></div>
+        <div class="total input"><h2 data-i18n="总输入">总输入</h2><p><span id="total-input">—</span><span class="unit">W</span></p></div>
+        <div class="total output"><h2 data-i18n="总输出">总输出</h2><p><span id="total-output">—</span><span class="unit">W</span></p></div>
       </div>
     </section>
     <section class="port-section" aria-labelledby="ports-title">
-      <h2 id="ports-title">USB-C 端口</h2>
+      <h2 id="ports-title" data-i18n="USB-C 端口">USB-C 端口</h2>
       <div id="ports" class="ports"></div>
     </section>
     <footer class="footer">
       <p id="discharge-summary">Discharging × — · Total —</p>
       <dl>
-        <div><dt>Session · 本次运行</dt><dd id="session-elapsed">—</dd></div>
-        <div><dt>Monitored · 累计监测</dt><dd id="monitored-total">—</dd></div>
-        <div><dt>连接</dt><dd id="connection">—</dd></div>
-        <div><dt>记录</dt><dd id="recording" data-recording="unknown">REC —</dd></div>
-        <div id="sample-age-row"><dt>数据年龄</dt><dd id="sample-age">—</dd></div>
-        <div><dt>快照更新</dt><dd id="updated">—</dd></div>
+        <div><dt data-i18n="Session · 本次运行">Session · 本次运行</dt><dd id="session-elapsed">—</dd></div>
+        <div><dt data-i18n="Monitored · 累计监测">Monitored · 累计监测</dt><dd id="monitored-total">—</dd></div>
+        <div><dt data-i18n="连接">连接</dt><dd id="connection">—</dd></div>
+        <div><dt data-i18n="记录">记录</dt><dd id="recording" data-recording="unknown">REC —</dd></div>
+        <div id="sample-age-row"><dt data-i18n="数据年龄">数据年龄</dt><dd id="sample-age">—</dd></div>
+        <div><dt data-i18n="快照更新">快照更新</dt><dd id="updated">—</dd></div>
       </dl>
       <div class="footer-tools">
-        <p>每秒刷新 · 只读监测</p>
-        <label class="theme-control" for="theme">主题
-          <select id="theme" name="theme">
-            <option value="system">跟随系统</option>
-            <option value="light">浅色</option>
-            <option value="dark">深色</option>
-          </select>
-        </label>
+        <p data-i18n="每秒刷新 · 只读监测">每秒刷新 · 只读监测</p>
+
       </div>
     </footer>
-    <noscript><p class="notice">请启用 JavaScript 以获取实时数据。</p></noscript>
+    <noscript><p class="notice" data-i18n="请启用 JavaScript 以获取实时数据。">请启用 JavaScript 以获取实时数据。</p></noscript>
   </main>
 </body>
 </html>

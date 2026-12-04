@@ -18,7 +18,8 @@ let nextSnapshot;
 function element(id) {
   const value = {
     dataset: {}, style: {}, hidden: false, textContent: "", value: "",
-    addEventListener() {},
+    events: {},
+    addEventListener(name, callback) { this.events[name] = callback; },
     append(child) { elements.set(child.id, child); },
     set innerHTML(html) { registerIds(html); },
   };
@@ -35,6 +36,7 @@ const context = {
     documentElement: element(),
     getElementById(id) { assert(elements.has(id), `Missing element ${id}`); return elements.get(id); },
     querySelector(selector) { assert.equal(selector, ".board"); return board; },
+    querySelectorAll() { return []; },
     createElement() { return element(); },
     addEventListener(name, callback) { documentEvents[name] = callback; },
   },
@@ -70,6 +72,9 @@ const context = {
         entry[1].callback();
       }
       await new Promise(setImmediate);
+    } else if (action.language) {
+      elements.get("language").value = action.language;
+      elements.get("language").events.change();
     } else if (action.event) {
       (windowEvents[action.event] || documentEvents[action.event])();
     } else {
@@ -83,6 +88,8 @@ const context = {
                   session_elapsed: elements.get("session-elapsed").textContent,
                   monitored_total: elements.get("monitored-total").textContent,
                   temperature: elements.get("temperature").textContent,
+                  language: context.document.documentElement.lang,
+                  connection: elements.get("connection").textContent,
                   soc: elements.get("soc").textContent });
   }
   process.stdout.write(JSON.stringify(output));
