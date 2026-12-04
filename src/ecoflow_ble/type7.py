@@ -209,7 +209,12 @@ async def session(expected, log, *, discover, open_client, codecs, generate, tim
             disconnected_at = now()
             inbox.fail(ConnectionError("Device disconnected during key exchange"))
             # Publish before awaiting coroutines resume or teardown advances time.
-            log.emit("connection_lost", disconnected_at=disconnected_at)
+            try:
+                log.emit("connection_lost", disconnected_at=disconnected_at)
+            except OSError:
+                # The queued disconnect remains the session failure. A failed
+                # log write must not also escape the native callback.
+                pass
 
     async with open_client(device, disconnected) as client:
         try:

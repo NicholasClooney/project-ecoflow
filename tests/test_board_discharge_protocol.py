@@ -27,12 +27,13 @@ class EndOfSyntheticInput(Exception):
 @unittest.skipUnless(os.environ.get("ECOFLOW_TEST_UPSTREAM"), "optional pinned checkout not supplied")
 class DischargeProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_disconnect_freezes_at_callback_before_receive_task_resumes(self):
-        for delay in (0, 6):
-            with self.subTest(delay=delay):
+        for delay, log_failure in ((0, False), (6, False), (6, True)):
+            with self.subTest(delay=delay, log_failure=log_failure):
                 f = protocol_fixtures.SessionProtocolTests.fixture(self)
                 frame = await f.encrypt_raw(display_frame(f.codecs, state_field(1)))
                 f.hooks.auth_chunks = [frame]
                 state, clock, callbacks, immediate = BoardState(), [0.0], {}, []
+                callback_errors = []
                 record = advertisement_record()
                 service = SimpleNamespace(uuid=SERVICE, handle=1, description="", characteristics=[
                     SimpleNamespace(uuid=WRITE, handle=2, description="", properties=["write"], descriptors=[]),
@@ -61,7 +62,10 @@ class DischargeProtocolTests(unittest.IsolatedAsyncioTestCase):
 
                 def disconnect():
                     clock[0] = 12
-                    callbacks["disconnect"](None)
+                    try:
+                        callbacks["disconnect"](None)
+                    except OSError as error:
+                        callback_errors.append(error)
                     immediate.append(state.snapshot(now=clock[0]))
 
                 def delay_resume():
@@ -70,6 +74,8 @@ class DischargeProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async def operation(emit):
                     def deliver(event, **data):
                         emit(event, **data)
+                        if event == "connection_lost" and log_failure:
+                            raise OSError(28, "Synthetic log storage is full")
                         if event == "battery_candidate":
                             loop = asyncio.get_running_loop()
                             loop.call_soon(disconnect)
@@ -91,6 +97,7 @@ class DischargeProtocolTests(unittest.IsolatedAsyncioTestCase):
 
                 with self.assertRaises(ConnectionError):
                     await asyncio.wait_for(collect_board(operation, state=state, now=lambda: clock[0]), 2)
+                self.assertEqual(callback_errors, [])
                 self.assertEqual(len(immediate), 1)
                 self.assertEqual(immediate[0]["connection"], "disconnected")
                 self.assertEqual(immediate[0]["discharge_total_seconds"], 2)
