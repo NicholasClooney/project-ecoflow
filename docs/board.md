@@ -55,10 +55,11 @@ instruction and exits before prompting for an ID, saving it or starting BLE.
 Identity setup now finishes before discovery; the original session preparation
 callback is idempotent. The loopback port is exclusively reserved first, so an occupied port does not
 launch setup. The same socket becomes the HTTP server after synchronous
-identity preparation succeeds; only then is its usable URL published. The
-reservation closes on setup failure/cancellation. Initial `--output` recording
-opens after HTTP startup and successful identity preparation, before BLE, so
-a failed bind or cancelled setup does not consume a recording file name. Help, `--check` and `--demo` never access
+identity preparation succeeds. Initial `--output` recording must then open
+successfully before the usable URL is published or BLE starts. An existing
+output file is preserved; recording failure releases HTTP without publishing
+a URL. The reservation closes on setup failure/cancellation, and a failed bind
+or cancelled setup does not consume a recording file name. Help, `--check` and `--demo` never access
 Keychain or launch the browser/account flow.
 
 ## Private JSONL recordings
@@ -105,7 +106,8 @@ Open <http://127.0.0.1:8473/>. The default command (also `--web`) runs the TUI a
 process and event loop, using one state and one authenticated BLE session.
 `--no-web` runs the TUI without HTTP. After binding, the actual local URL
 appears in the same TUI panel (after authentication, so it does not disturb
-the hidden prompt); web-only mode prints it once after identity setup and HTTP startup.
+the hidden prompt); web-only mode prints it once after identity setup, HTTP startup and any
+initial recording have succeeded.
 `--web-only` does not create a terminal UI or keyboard controls; the hidden
 identity prompt and Keychain preparation still run as usual. Stop it with
 Ctrl-C. `--temporary-id` works in both web modes. `--web`, `--web-only` and `--no-web` are

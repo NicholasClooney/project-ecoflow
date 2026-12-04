@@ -94,19 +94,30 @@ class WebCLIFlows(unittest.TestCase):
                      load_primitives=lambda _: object(), output=io.StringIO())
             self.assertFalse(Path("captures/retry.jsonl").exists())
             listener.close()
+            output = io.StringIO()
             async def session(args, expected, codecs, log, **options):
                 log.emit("protocol_stage", status="owned_account_authenticated")
                 log.emit("soc_candidate", authenticated=True, value=73)
+                from urllib.parse import urlsplit
+                announced = output.getvalue().strip().removeprefix("Web: ")
+                self.assertEqual(announced, f"http://127.0.0.1:{port}/")
+                self.assertIn(b"<!doctype html", (await get(urlsplit(announced).port, "/")).lower())
             from types import SimpleNamespace
             store = lambda: SimpleNamespace(read=lambda: "123", write=unexpected)
             main(args, make_keychain=store, prompt=unexpected, run_session=session,
-                 load_primitives=lambda _: object(), output=io.StringIO())
+                 load_primitives=lambda _: object(), output=output)
             content = Path("captures/retry.jsonl").read_bytes()
             self.assertIn(b"soc_candidate", content)
-            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                main(args, make_keychain=store, run_session=unexpected,
-                     load_primitives=lambda _: object(), output=io.StringIO())
-            self.assertEqual(Path("captures/retry.jsonl").read_bytes(), content)
+            for retry_args in [args, ["--no-web", "--output", "captures/retry.jsonl"]]:
+                failed_output = io.StringIO()
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+                    main(retry_args, make_keychain=store, run_session=unexpected,
+                         load_primitives=lambda _: object(), output=failed_output)
+                self.assertEqual(failure.exception.code, 1)
+                self.assertNotIn("Web: http", failed_output.getvalue())
+                self.assertEqual(Path("captures/retry.jsonl").read_bytes(), content)
+                with socket.socket() as client:
+                    self.assertNotEqual(client.connect_ex(("127.0.0.1", port)), 0)
 
     def test_both_cli_modes_share_live_telemetry_and_initial_recording(self):
         for mode in [None, "--web", "--web-only"]:

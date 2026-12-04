@@ -419,7 +419,7 @@ async def run_board(operation, *, state, terminal=None, recording=None, record=N
 
 
 async def run_web_board(operation, *, state, port=8473, live_step_seconds=2,
-                        terminal=None, record=None, output=None, prepare=None):
+                        terminal=None, record=None, output=None, prepare=None, start_recording=None):
     """Reserve loopback before synchronous setup; publish HTTP only when ready."""
     from ecoflow_ble.board_web import serve_board
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -439,6 +439,8 @@ async def run_web_board(operation, *, state, port=8473, live_step_seconds=2,
         async with serve_board(lambda: state.snapshot(now=time.monotonic()),
                                port=port, live_step_seconds=live_step_seconds,
                                sock=listener) as bound_port:
+            if start_recording is not None:
+                start_recording()
             url = f"Web: http://127.0.0.1:{bound_port}/"
             if terminal is not None:
                 terminal.status_line = url
@@ -606,8 +608,6 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                 # Resolve first-use identity before discovery or any connection.
                 # The existing session prepare seam is retained as an idempotent guard.
                 prepare()
-                if args.output:
-                    recorder.start(path)
                 await (run_session or run)(args, expected, codecs, SimpleNamespace(emit=emit),
                     driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
             finally:
@@ -616,14 +616,19 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         with BoardRecorder(state) as recorder:
             if terminal is not None:
                 terminal.on_record = recorder.toggle
+            def start_recording():
+                if args.output:
+                    recorder.start(path)
             async def execute():
                 nonlocal runner_task
                 runner_task = asyncio.current_task()
                 if web_enabled:
                     return await run_web_board(operation, state=state, terminal=terminal,
                         record=recorder.emit, port=args.web_port or 8473,
-                        live_step_seconds=args.live_step_seconds, output=output, prepare=prepare)
+                        live_step_seconds=args.live_step_seconds, output=output, prepare=prepare,
+                        start_recording=start_recording)
                 prepare()
+                start_recording()
                 return await run_board(operation, state=state, terminal=terminal,
                                        record=recorder.emit)
             asyncio.run(execute())
