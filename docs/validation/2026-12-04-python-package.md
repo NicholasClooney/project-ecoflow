@@ -42,7 +42,7 @@ contents were clean, but tar member headers still recorded the builder's
 username and numeric ownership. The earlier content check did not cover those
 headers. A build-only `setup.py` now supplies a setuptools sdist command that
 writes all tar members with uid/gid `0`, empty owner/group names and no PAX
-ownership fields, without host account lookups. The backend and dependency
+ownership fields, so builder identity is not written to the archive. The backend and dependency
 requirements are unchanged. The wheel's member names and bytes remain identical;
 the sdist adds only `setup.py` to its prior member list.
 
