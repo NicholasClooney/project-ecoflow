@@ -94,6 +94,46 @@ class BoardState:
                 if self.last_sample_at is None or received_at > self.last_sample_at:
                     self.last_sample_at = received_at
 
+    def snapshot(self, *, now: float, recording: bool = False) -> dict:
+        """Return independent JSON containers with only visible telemetry fields.
+
+        Recompute freshness on every read, including when no new events arrive.
+        No event metadata, device identity or raw protocol data leaves this API.
+        """
+        if not _finite(now):
+            raise ValueError("now must be finite monotonic seconds")
+        ports = {}
+        for port in _PORTS:
+            power = self._value((port, "usb_pow"), now)
+            direction = None if power is None else "in" if power > 0 else "out" if power < 0 else "idle"
+            ports[port] = {
+                "direction": direction,
+                "watts": abs(power) if power is not None else None,
+                "volts": self._value((port, "usb_vol"), now),
+                "amps": self._value((port, "usb_amp"), now),
+            }
+        active = any(self._value(key, now) is not None for key in self._samples)
+        freshness = "live" if active else "stale" if self.last_sample_at is not None else "waiting"
+        if self.connection != "connected":
+            freshness = "offline"
+        return {
+            "connection": self.connection,
+            "freshness": freshness,
+            "sample_age_seconds": (None if self.last_sample_at is None
+                                   else float(max(0, now - self.last_sample_at))),
+            "recording": bool(recording),
+            "battery": {
+                "soc_percent": self._value("cms_batt_soc", now),
+                "state_code": self._value("cms_chg_dsg_state", now),
+                "charge_limit_percent": self._value("cms_max_chg_soc", now),
+            },
+            "totals": {
+                "input_w": self._value("pow_in_sum_w", now),
+                "output_w": self._value("pow_out_sum_w", now),
+            },
+            "ports": ports,
+        }
+
     def _value(self, key, now):
         sample = self._samples.get(key)
         if (sample is None or self.connection != "connected"
@@ -155,14 +195,11 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
     At 74+ columns include per-port V/A; at 44+ pair C1/C2 and C3/C4.
     Narrower terminals stack ports. Stale/offline fields show —, not zero.
     """
-    if not _finite(now):
-        raise ValueError("now must be finite monotonic seconds")
+    snapshot = state.snapshot(now=now, recording=recording)
     width = max(1, int(width))
-    def value(key):
-        return state._value(key, now)
-
-    soc, status, limit = (value(key) for key in
-                          ("cms_batt_soc", "cms_chg_dsg_state", "cms_max_chg_soc"))
+    battery = snapshot["battery"]
+    soc, status, limit = (battery[key] for key in
+                          ("soc_percent", "state_code", "charge_limit_percent"))
     status_text = {1: "Discharging (1)", 2: "Charging (2)"}.get(status)
     if status_text is None:
         status_text = "—" if status is None else f"Unknown ({status})"
@@ -173,18 +210,19 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         [(f"Limit {limit if limit is not None else '—'}%", "" if limit is not None else "dim")],
     ])]
     rows.append(_join([
-        [(f"IN {_number(value(_TOTALS[0]))} W", "in" if value(_TOTALS[0]) is not None else "dim")],
-        [(f"OUT {_number(value(_TOTALS[1]))} W", "out" if value(_TOTALS[1]) is not None else "dim")],
+        [(f"IN {_number(snapshot['totals']['input_w'])} W", "in" if snapshot["totals"]["input_w"] is not None else "dim")],
+        [(f"OUT {_number(snapshot['totals']['output_w'])} W", "out" if snapshot["totals"]["output_w"] is not None else "dim")],
     ]))
 
     def port_row(port):
-        power = value((port, "usb_pow"))
-        direction = "—" if power is None else "IN" if power > 0 else "OUT" if power < 0 else "IDLE"
-        style = "in" if direction == "IN" else "out" if direction == "OUT" else "dim"
-        spans = [(f"{port} {direction} {_number(abs(power) if power is not None else None)} W", style)]
+        readings = snapshot["ports"][port]
+        direction = readings["direction"]
+        style = direction if direction in ("in", "out") else "dim"
+        label = direction.upper() if direction is not None else "—"
+        spans = [(f"{port} {label} {_number(readings['watts'])} W", style)]
         if width >= 74:
-            for field, unit in (("usb_vol", "V"), ("usb_amp", "A")):
-                reading = value((port, field))
+            for field, unit in (("volts", "V"), ("amps", "A")):
+                reading = readings[field]
                 spans.append((f"  {_number(reading)} {unit}", "" if reading is not None else "dim"))
         return spans
 
@@ -192,16 +230,14 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         rows.extend(_join([port_row(a), port_row(b)]) for a, b in (("C1", "C2"), ("C3", "C4")))
     else:
         rows.extend(port_row(port) for port in _PORTS)
-    active = any(state._value(key, now) is not None for key in state._samples)
-    freshness = ("live" if active else "stale" if state.last_sample_at is not None else "waiting")
-    if state.connection != "connected":
-        freshness = "offline"
-    age = "—" if state.last_sample_at is None else f"{max(0, now - state.last_sample_at):.1f}s"
+    connection, freshness = snapshot["connection"], snapshot["freshness"]
+    age_seconds = snapshot["sample_age_seconds"]
+    age = "—" if age_seconds is None else f"{age_seconds:.1f}s"
     rows.append(_join([
-        [(state.connection, "good" if state.connection == "connected" else "dim")],
-        [(freshness, "good" if active else "dim")],
+        [(connection, "good" if connection == "connected" else "dim")],
+        [(freshness, "good" if freshness == "live" else "dim")],
         [(f"sample {age} ago", "dim")],
-        [("REC on" if recording else "REC off", "")],
+        [("REC on" if snapshot["recording"] else "REC off", "")],
         [("Ctrl-C exit", "dim")],
     ]))
     return "\n".join(line for row in rows for line in _fit(row, width, color))

@@ -1,6 +1,7 @@
 """User-visible board flows, runnable directly before the package migration."""
 
 import importlib.util
+import json
 from pathlib import Path
 import re
 import unittest
@@ -191,6 +192,101 @@ class BoardViewTests(unittest.TestCase):
         power(self.state, C1=12)
         self.assertIn("C1 IN 12.0 W", render(self.state, now=15))
         self.assertIn("C1 — — W", render(self.state, now=15.001))
+
+    def test_snapshot_is_an_exact_json_allowlist_even_with_private_event_metadata(self):
+        observe(self.state, "soc_candidate", value=73.5, device_id="private-sentinel",
+                raw="private-sentinel", identity={"secret": "private-sentinel"})
+        observe(self.state, "battery_candidate", readings=[
+            {"field": "cms_chg_dsg_state", "value": 99},
+            {"field": "cms_max_chg_soc", "value": 80},
+            {"field": "private-sentinel", "value": 123},
+        ])
+        observe(self.state, "power_candidate", readings=[
+            {"field": "pow_in_sum_w", "value": 60},
+            {"field": "pow_out_sum_w", "value": 30},
+            {"port": "C2", "field": "usb_pow", "value": 60},
+            {"port": "C2", "field": "usb_vol", "value": 20},
+            {"port": "C2", "field": "usb_amp", "value": 3},
+            {"port": "C3", "field": "usb_pow", "value": -30},
+            {"port": "C4", "field": "usb_pow", "value": -0.0},
+        ])
+        snapshot = self.state.snapshot(now=11, recording=True)
+        self.assertEqual(snapshot, {
+            "connection": "connected", "freshness": "live", "sample_age_seconds": 1.0,
+            "recording": True,
+            "battery": {"soc_percent": 73.5, "state_code": 99, "charge_limit_percent": 80},
+            "totals": {"input_w": 60, "output_w": 30},
+            "ports": {
+                "C1": {"direction": None, "watts": None, "volts": None, "amps": None},
+                "C2": {"direction": "in", "watts": 60, "volts": 20, "amps": 3},
+                "C3": {"direction": "out", "watts": 30, "volts": None, "amps": None},
+                "C4": {"direction": "idle", "watts": 0.0, "volts": None, "amps": None},
+            },
+        })
+        encoded = json.dumps(snapshot, allow_nan=False)
+        self.assertNotIn("private-sentinel", encoded)
+        self.assertEqual(json.loads(encoded), snapshot)
+        self.assertIs(type(snapshot["sample_age_seconds"]), float)
+        self.assertIs(type(snapshot["recording"]), bool)
+        text = render(self.state, now=11, recording=True)
+        for expected in ("Battery 73.5%", "Unknown (99)", "Limit 80%", "IN 60.0 W",
+                         "OUT 30.0 W", "C2 IN 60.0 W", "20.0 V", "3.0 A",
+                         "C3 OUT 30.0 W", "C4 IDLE 0.0 W", "sample 1.0s ago", "REC on"):
+            self.assertIn(expected, text)
+
+    def test_snapshot_containers_are_independent_of_each_other_and_future_state(self):
+        power(self.state, C2=60)
+        first = self.state.snapshot(now=10)
+        second = self.state.snapshot(now=10)
+        first["connection"] = "mutated"
+        first["battery"]["soc_percent"] = 123
+        first["totals"]["input_w"] = 999
+        first["ports"]["C2"]["watts"] = 999
+        first["ports"]["private"] = {"secret": 1}
+        self.assertEqual(self.state.snapshot(now=10), second)
+        power(self.state, at=11, C2=30)
+        self.assertEqual(second["ports"]["C2"]["watts"], 60)
+        self.assertEqual(self.state.snapshot(now=11)["ports"]["C2"]["watts"], 30)
+
+    def test_snapshot_and_tui_expire_partial_values_on_read_without_new_events(self):
+        observe(self.state, "soc_candidate", value=70)
+        power(self.state, C1=20)
+        power(self.state, at=14, C2=-12)
+        snapshot = self.state.snapshot(now=16)
+        self.assertEqual(snapshot["freshness"], "live")
+        self.assertEqual(snapshot["sample_age_seconds"], 2.0)
+        self.assertIsNone(snapshot["battery"]["soc_percent"])
+        self.assertIsNone(snapshot["ports"]["C1"]["watts"])
+        self.assertEqual(snapshot["ports"]["C2"]["watts"], 12)
+        text = render(self.state, now=16)
+        self.assertIn("Battery —%", text)
+        self.assertIn("C1 — — W", text)
+        self.assertIn("C2 OUT 12.0 W", text)
+        expired = self.state.snapshot(now=20)
+        self.assertEqual(expired["freshness"], "stale")
+        self.assertEqual(expired["sample_age_seconds"], 6.0)
+        self.assertIsNone(expired["ports"]["C2"]["watts"])
+        self.assertIsNone(expired["ports"]["C2"]["direction"])
+        self.assertIn("stale", render(self.state, now=20))
+
+    def test_snapshot_waiting_and_disconnect_never_expose_old_readings(self):
+        initial = self.state.snapshot(now=10)
+        self.assertEqual(initial["freshness"], "waiting")
+        self.assertIsNone(initial["sample_age_seconds"])
+        self.assertFalse(initial["recording"])
+        observe(self.state, "soc_candidate", value=80)
+        power(self.state, C2=60)
+        self.state.set_connection("disconnected")
+        snapshot = self.state.snapshot(now=10.5)
+        self.assertEqual(snapshot["freshness"], "offline")
+        self.assertEqual(snapshot["sample_age_seconds"], 0.5)
+        self.assertTrue(all(value is None for value in snapshot["battery"].values()))
+        self.assertTrue(all(value is None for value in snapshot["totals"].values()))
+        self.assertTrue(all(value is None for port in snapshot["ports"].values() for value in port.values()))
+        self.state.set_connection("connected")
+        self.assertIsNone(self.state.snapshot(now=11)["ports"]["C2"]["watts"])
+        with self.assertRaises(ValueError):
+            self.state.snapshot(now=float("inf"))
 
     def test_colors_have_equivalent_text_and_fit_even_tiny_terminal_widths(self):
         power(self.state, C1=12, C2=-24)
