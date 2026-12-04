@@ -555,6 +555,8 @@ async def with_checkpoints(operation, *, checkpoint, sleep=asyncio.sleep, warnin
                 if not warned:
                     warning("Board statistics checkpoint failed; monitoring continues and saving will be retried.")
                     warned = True
+            else:
+                warned = False
 
     timer = asyncio.create_task(periodically())
     try:

@@ -257,11 +257,25 @@ class CheckpointFlows(unittest.IsolatedAsyncioTestCase):
                     await clock.minute()
                     self.assertEqual(json.loads(path.read_text())["monitored_total_seconds"], 220)
                     state.value = BoardTotals(225, 5, 85)
+                    root.rename(backup)
+                    root.write_text("blocked again")
+                    try:
+                        await clock.minute()
+                        self.assertEqual(len(warnings), 2)
+                        await clock.minute()
+                        self.assertEqual(len(warnings), 2)
+                        self.assertEqual(json.loads((backup / path.name).read_text())["monitored_total_seconds"], 220)
+                    finally:
+                        root.unlink()
+                        backup.rename(root)
+                    await clock.minute()
+                    self.assertEqual(json.loads(path.read_text())["monitored_total_seconds"], 225)
+                    state.value = BoardTotals(230, 5, 90)
                     return "completed"
                 result = await with_checkpoints(session, checkpoint=checkpoint, sleep=clock.sleep, warning=warnings.append)
                 self.assertEqual(result, "completed")
                 self.assertEqual(clock.active, 0)
-            self.assertEqual(read_totals(root), BoardTotals(225, 5, 85))
+            self.assertEqual(read_totals(root), BoardTotals(230, 5, 90))
 
     async def test_cancellation_and_session_failure_settle_timer_and_save_after_cleanup(self):
         for cancel in [False, True]:
