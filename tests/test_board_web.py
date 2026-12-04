@@ -197,8 +197,6 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
         fields += [(("totals", key), 0) for key in sample()["totals"]]
         fields += [(("ports", port, key), 0) for port in sample()["ports"]
                    for key in ("watts", "volts", "amps")]
-        fields += [(("ports", port, "direction"), direction) for port in sample()["ports"]
-                   for direction in ("in", "out", "idle")]
         for path, reading in fields:
             with self.subTest(path=path, reading=reading):
                 source = sample(battery={}, totals={}, ports={}, recording=True)
@@ -218,6 +216,25 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(container[path[-1]], reading)
                 container[path[-1]] = None
                 self.assert_empty_telemetry(value)
+
+    async def test_direction_alone_waits_but_direction_with_real_zero_is_live(self):
+        for direction in ("in", "out", "idle"):
+            for watts in (None, 0):
+                with self.subTest(direction=direction, watts=watts):
+                    source = sample(battery={}, totals={}, recording=True,
+                                    ports={"C1": {"direction": direction, "watts": watts}})
+                    async with web.serve_board(lambda: source, port=0) as port:
+                        status, _, body = await request(port)
+                    value = json.loads(body)
+                    self.assertEqual(status, 200)
+                    self.assertIs(value["recording"], True)
+                    if watts is None:
+                        self.assertEqual(value["freshness"], "waiting")
+                        self.assert_empty_telemetry(value)
+                    else:
+                        self.assertEqual(value["freshness"], "live")
+                        self.assertEqual(value["ports"]["C1"],
+                                         {"direction": direction, "watts": 0, "volts": None, "amps": None})
 
     async def test_values_cannot_smuggle_strings_booleans_nonfinite_numbers_or_nested_data(self):
         for bad in (True, "SECRET", {"raw": "SECRET"}, [5], float("nan"), float("inf"), 10**400):
@@ -274,9 +291,47 @@ class BoardWebTests(unittest.IsolatedAsyncioTestCase):
                             ("/board.js", "board.js", "text/javascript")):
                         status, headers, body = await request(port, path)
                         self.assertEqual(status, 200)
-                        self.assertEqual(body, fixtures[filename])
+                        expected = fixtures[filename]
+                        if path == "/board.css":
+                            expected += b"\n:root { --board-live-step: 2s; }\n"
+                        self.assertEqual(body, expected)
                         self.assertEqual(headers["Content-Type"], content_type + "; charset=utf-8")
                         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+    async def test_live_step_override_is_normalized_and_only_changes_stylesheet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            assets = package / "board_static"
+            assets.mkdir()
+            (assets / "board.css").write_bytes(b".recording { animation-duration: 2s }")
+            (assets / "index.html").write_bytes(b"<html>board</html>")
+            (assets / "board.js").write_bytes(b"// board script")
+            with patch.object(web.resources, "files", return_value=package):
+                for seconds, normalized in ((0.125, "0.125"), (2.0, "2"), (3, "3"), (1e-6, "1e-06")):
+                    with self.subTest(seconds=seconds):
+                        async with web.serve_board(sample, port=0, live_step_seconds=seconds) as port:
+                            status, headers, body = await request(port, "/board.css")
+                            expected = b".recording { animation-duration: 2s }" + (
+                                f"\n:root {{ --board-live-step: {normalized}s; }}\n".encode("ascii"))
+                            self.assertEqual(status, 200)
+                            self.assertEqual(body, expected)
+                            self.assertEqual(int(headers["Content-Length"]), len(expected))
+                            for path, expected in (("/", b"<html>board</html>"),
+                                                   ("/index.html", b"<html>board</html>"),
+                                                   ("/board.js", b"// board script")):
+                                status, _, body = await request(port, path)
+                                self.assertEqual(status, 200)
+                                self.assertEqual(body, expected)
+                            status, _, body = await request(port)
+                            self.assertEqual(status, 200)
+                            self.assertEqual(json.loads(body), sample())
+
+    async def test_invalid_live_step_is_rejected_before_serving(self):
+        for seconds in (0, -1, True, False, "2", "2; } body { display:none", None, [], {},
+                        float("nan"), float("inf"), -float("inf"), 10**400):
+            with self.subTest(seconds=seconds), self.assertRaises(ValueError):
+                async with web.serve_board(no_snapshot, port=0, live_step_seconds=seconds):
+                    self.fail("Invalid animation step was accepted")
 
     async def test_unrelated_paths_traversal_queries_and_control_routes_are_not_served(self):
         async with web.serve_board(no_snapshot, port=0) as port:

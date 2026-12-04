@@ -90,8 +90,10 @@ def _public_snapshot(value):
         },
     }
     groups = (result["battery"], result["totals"], *result["ports"].values())
-    if live and not any(value is not None for group in groups for value in group.values()):
+    if live and not any(type(value) in (int, float) for group in groups for value in group.values()):
         result["freshness"] = "waiting"
+        for port in result["ports"].values():
+            port["direction"] = None
     return result
 
 
@@ -134,7 +136,7 @@ def _response(status, body=None, content_type="text/plain; charset=utf-8"):
     return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
 
 
-def _get(target, snapshot):
+def _get(target, snapshot, live_css):
     try:
         if target == "/api/snapshot":
             body = json.dumps(_public_snapshot(snapshot()), allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -145,6 +147,8 @@ def _get(target, snapshot):
                 body = resources.files("ecoflow_ble").joinpath("board_static", filename).read_bytes()
             except (FileNotFoundError, NotADirectoryError):
                 return _response(404)
+            if target == "/board.css":
+                body += live_css
             return _response(200, body, content_type)
         return _response(404)
     except Exception:
@@ -152,7 +156,7 @@ def _get(target, snapshot):
         return _response(500)
 
 
-async def _serve_request(reader, writer, snapshot):
+async def _serve_request(reader, writer, snapshot, live_css):
     try:
         async with asyncio.timeout(_REQUEST_SECONDS):
             try:
@@ -161,7 +165,7 @@ async def _serve_request(reader, writer, snapshot):
                 writer.write(_response(431))
             else:
                 status, target = _request(header) if len(header) <= _HEADER_LIMIT else (431, None)
-                response = _get(target, snapshot) if status == 200 else _response(status)
+                response = _get(target, snapshot, live_css) if status == 200 else _response(status)
                 writer.write(response)
             await writer.drain()
     except asyncio.IncompleteReadError:
@@ -180,15 +184,21 @@ async def _serve_request(reader, writer, snapshot):
 
 
 @asynccontextmanager
-async def serve_board(snapshot: Callable[[], Mapping], *, port: int) -> AsyncIterator[int]:
+async def serve_board(snapshot: Callable[[], Mapping], *, port: int,
+                      live_step_seconds: float = 2) -> AsyncIterator[int]:
     """Bind 127.0.0.1 and yield the bound port (use 0 for a dynamic test port).
 
     Each connection accepts one bounded, body-free request and then closes.
     Exiting, including cancellation, closes the listener and all active clients.
     The snapshot callback must return promptly without blocking the event loop.
+    live_step_seconds configures only the Live CSS animation step, not recording.
     """
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("port must be an integer between 0 and 65535")
+    step = _number(live_step_seconds)
+    if step is None or step <= 0:
+        raise ValueError("live_step_seconds must be a finite positive number")
+    live_css = f"\n:root {{ --board-live-step: {step:.15g}s; }}\n".encode("ascii")
     tasks = set()
     writers = set()
     stopping = False
@@ -198,7 +208,7 @@ async def serve_board(snapshot: Callable[[], Mapping], *, port: int) -> AsyncIte
             writer.transport.abort()
             return
         writers.add(writer)
-        task = asyncio.create_task(_serve_request(reader, writer, snapshot))
+        task = asyncio.create_task(_serve_request(reader, writer, snapshot, live_css))
         tasks.add(task)
 
         def finished(done):
