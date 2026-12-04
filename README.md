@@ -299,19 +299,24 @@ the terminal prompt. Do not paste credentials or that storage file into a report
 
 ### Obtain your account ID locally
 
-On macOS, open a verified local copy of the GnoX community account tool:
+On macOS, download, verify, and locally harden the GnoX community account tool:
 
 ```sh
 python3 account_tool.py
 ```
 
 This separate launcher uses only the Python standard library. It downloads
-public HTML into a private temporary directory, checks its SHA256, and opens
-the file in your default browser only after verification. Download, checksum,
-or browser-launch failures exit unsuccessfully. It accepts no credentials or
-ID, does not read browser data, and performs no BLE operation. The temporary
-directory remains because browser opening is asynchronous; after closing the
-page, you may delete the directory printed by the launcher.
+public HTML into memory, checks the original SHA256, applies the local hardening
+described below, then saves a private temporary copy. Verification or hardening
+failure writes no page and opens nothing. macOS `open` uses your `.html` file
+association: it may open an editor rather than a browser. If so, use your own
+trusted browser's **File → Open File** to select the printed, hardened local
+file. Do not substitute a newly downloaded or original upstream page.
+Download (including interrupted HTTP responses), checksum, hardening, or opening
+failures exit unsuccessfully. The launcher accepts no credentials or ID, does not
+read browser data, and performs no BLE operation. The temporary directory remains
+because opening is asynchronous; after closing the page, delete the directory
+printed by the launcher if no longer needed.
 
 The tool is **community software by GnoX, not an official EcoFlow tool**,
 recommended by the [ha-ef-ble wiki](https://github.com/rabits/ha-ef-ble/wiki#configuration).
@@ -320,6 +325,17 @@ to the selected official `https://<region>.ecoflow.com/auth/login` endpoint
 and reads `data.user.userId`. It has no external scripts, automatic multi-region
 retry, credential logging, or credential storage code; its only localStorage
 use is the display theme. Your browser's own password-saving settings still apply.
+
+The original page interpolates runtime API results into HTML. After checking the
+original hash, this launcher replaces that result renderer **only in the local
+copy**: successful IDs must be ASCII digit strings and are assigned using
+`textContent`; errors use a fixed message, never raw server details. The local
+transformation also removes the result-template interpolation calls and clears
+the password input before invoking the login function. The password still exists
+in browser memory for that request; clearing the field is not memory erasure.
+Unexpected replacement counts or a remaining `innerHTML` sink stop the launcher.
+The final local file differs from the upstream hash by these reviewed changes;
+the recorded hash authenticates the original download before transformation.
 
 In the local page, enter the same account used to bind this P511 in the official
 iPhone App. Select that **account's region/host**, not your current location;
@@ -331,8 +347,10 @@ Keep credentials and the numeric ID on your own machine: do not send them,
 login responses, screenshots, or browser storage to chat. Enter the resulting
 ID only at the BLE CLI's hidden prompt. Login confirms the account ID; the
 device's matching authentication response is still needed to verify BLE access.
-The local HTML flow has succeeded for the operator; future server or browser
-changes may still cause failure. No direct iPhone UI for displaying the ID is claimed.
+The original local HTML flow previously succeeded for the operator. The hardened
+version has offline checks only; no further login is required merely to validate
+this change. Server or browser changes may still cause failure. No direct iPhone
+UI for displaying the ID is claimed.
 
 The launcher pins [GnoX/gnox.github.io at
 `8879f0fb8a6e000a5f97df4d69533dcd32985e82`](https://github.com/GnoX/gnox.github.io/tree/8879f0fb8a6e000a5f97df4d69533dcd32985e82)

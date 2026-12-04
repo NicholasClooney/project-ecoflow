@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from http.client import HTTPException
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,41 @@ UPSTREAM_URL = (
 UPSTREAM_SHA256 = "5f7595cc0f28727a44c3f86632ec17ac26f9d2cca6945d2ee63e31d1a91d2b14"
 MAX_BYTES = 1_000_000
 
+# Our replacement renderer, applied only to a verified local download. No upstream
+# HTML is bundled. Server values never reach an HTML parser or an error message.
+TEXT_RESULT_RENDERER = r"""function showResult(success, content) {
+    const valid = success === true && typeof content === 'string'
+        && content.length > 0 && !/[^0-9]/.test(content);
+    result.style.display = 'block';
+    result.className = valid ? 'result success' : 'result error';
+    resultTitle.textContent = valid ? 'Your User ID' : 'Login failed';
+    resultContent.textContent = valid ? content
+        : 'Login failed or invalid account ID. Check your account in the official App.';
+}
+
+"""
+
+
+def harden_page(page: bytes) -> bytes:
+    """Transform a verified source in memory; reject an unexpected source shape."""
+    source = page.decode("utf-8")
+    replacements = (
+        (r"function showResult\([^)]*\)\s*\{.*?(?=function setLoading\()",
+         TEXT_RESULT_RENDERER),
+        (r"showResult\(true,.*?\);", "showResult(true, loginResult.userId);"),
+        (r"showResult\(false,\s*`.*?\$\{loginResult\.error\}.*?`\s*\);",
+         "showResult(false);"),
+        (r"(?=const loginResult = await ecoflowLogin\()",
+         "document.getElementById('password').value = '';\n            "),
+    )
+    for pattern, replacement in replacements:
+        source, count = re.subn(pattern, lambda _: replacement, source, flags=re.DOTALL)
+        if count != 1:
+            raise ValueError("Unexpected account tool source shape; stopped.")
+    if "innerHTML" in source:
+        raise ValueError("Unexpected HTML rendering boundary; stopped.")
+    return source.encode("utf-8")
+
 
 def download_page() -> bytes:
     """Download public source only, with a timeout and bounded response size."""
@@ -29,7 +66,7 @@ def download_page() -> bytes:
 
 
 def open_page(path: Path) -> None:
-    """Ask macOS to open the local HTML in the user's default browser."""
+    """Ask macOS to open local HTML with its registered file association."""
     subprocess.run(["/usr/bin/open", str(path)], check=True, capture_output=True)
 
 
@@ -39,11 +76,13 @@ def prepare_and_open(
     *,
     expected_sha256: str = UPSTREAM_SHA256,
     temp_root: str | None = None,
+    transform: Callable[[bytes], bytes] = harden_page,
 ) -> Path:
     """Verify before saving/opening; remove the temporary copy on failure."""
     page = download()
     if len(page) > MAX_BYTES or hashlib.sha256(page).hexdigest() != expected_sha256:
         raise ValueError("Downloaded page does not match the audited SHA256.")
+    page = transform(page)
     directory = Path(tempfile.mkdtemp(prefix="ecoflow-account-", dir=temp_root))
     path = directory / "user_id.html"
     try:
@@ -59,26 +98,29 @@ def prepare_and_open(
     return path
 
 
-def main() -> int:
+def main(argv=None, *, download=download_page, launch=open_page) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Download and verify the pinned GnoX community account tool, then "
-            "open its local HTML on macOS. No credentials or ID are accepted."
+            "Download, verify, and locally harden the pinned GnoX community "
+            "account tool, then open it via the macOS HTML file association. "
+            "No credentials or ID are accepted."
         )
     )
     # Do not echo unexpected arguments: someone might accidentally paste an ID.
-    if sys.argv[1:] not in ([], ["-h"], ["--help"]):
+    args = sys.argv[1:] if argv is None else argv
+    if args not in ([], ["-h"], ["--help"]):
         print("No arguments accepted except --help. Enter account details in the browser.")
         return 2
-    parser.parse_args()
+    parser.parse_args(args)
     try:
-        path = prepare_and_open(download_page, open_page)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        print("Account tool download, verification, or browser launch failed; stopped.")
+        path = prepare_and_open(download, launch)
+    except (OSError, ValueError, HTTPException, subprocess.SubprocessError):
+        print("Account tool download, verification, hardening, or opening failed; stopped.")
         return 1
-    print(f"Opened verified local community tool: {path}")
+    print(f"Asked macOS to open locally hardened community tool: {path}")
+    print("If an editor opens, use your trusted browser's File > Open File on that path.")
     print("Enter credentials only in that browser page. Do not share credentials or ID.")
-    print("After closing the page, delete its temporary directory if no longer needed.")
+    print(f"After closing the page, delete this temporary directory: {path.parent}")
     return 0
 
 
