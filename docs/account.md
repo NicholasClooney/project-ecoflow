@@ -13,7 +13,13 @@ On macOS, download, verify, and locally harden the GnoX community account tool:
 uv run ecoflow-account
 ```
 
-This separate launcher uses only the Python standard library. It downloads
+The board also offers this same launcher on first use, only after Keychain
+reports a genuinely missing identity and you choose the browser option in an
+interactive terminal. Existing identities, denied/locked Keychain access and
+noninteractive runs never open it automatically. After using the page, return
+to the board's hidden numeric-ID prompt. See [first-use setup](board.md#first-use-identity-setup).
+
+This launcher uses only the Python standard library. It downloads
 public HTML into memory, checks the original SHA256, applies the local hardening
 described below, then saves a private temporary copy. Verification or hardening
 failure writes no page and opens nothing. macOS `open` uses your `.html` file

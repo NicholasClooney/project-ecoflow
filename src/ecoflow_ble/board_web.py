@@ -8,6 +8,7 @@ import asyncio
 import json
 import math
 import re
+import socket
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from importlib import resources
@@ -185,9 +186,12 @@ async def _serve_request(reader, writer, snapshot, live_css):
 
 @asynccontextmanager
 async def serve_board(snapshot: Callable[[], Mapping], *, port: int,
-                      live_step_seconds: float = 2) -> AsyncIterator[int]:
+                      live_step_seconds: float = 2, sock: socket.socket | None = None) -> AsyncIterator[int]:
     """Bind 127.0.0.1 and yield the bound port (use 0 for a dynamic test port).
 
+    An optional prebound listening socket must be IPv4 loopback on this port;
+    this lets the CLI reserve the port during synchronous identity preparation.
+    The server takes ownership of that socket once startup succeeds.
     Each connection accepts one bounded, body-free request and then closes.
     Exiting, including cancellation, closes the listener and all active clients.
     The snapshot callback must return promptly without blocking the event loop.
@@ -195,6 +199,11 @@ async def serve_board(snapshot: Callable[[], Mapping], *, port: int,
     """
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("port must be an integer between 0 and 65535")
+    if sock is not None:
+        if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
+                or sock.getsockname()[0] != "127.0.0.1"
+                or port not in (0, sock.getsockname()[1])):
+            raise ValueError("sock must already listen on the selected IPv4 loopback port")
     step = _number(live_step_seconds)
     if step is None or step <= 0:
         raise ValueError("live_step_seconds must be a finite positive number")
@@ -219,7 +228,8 @@ async def serve_board(snapshot: Callable[[], Mapping], *, port: int,
 
         task.add_done_callback(finished)
 
-    server = await asyncio.start_server(accepted, "127.0.0.1", port, limit=_HEADER_LIMIT)
+    server = (await asyncio.start_server(accepted, "127.0.0.1", port, limit=_HEADER_LIMIT)
+              if sock is None else await asyncio.start_server(accepted, sock=sock, limit=_HEADER_LIMIT))
     try:
         yield server.sockets[0].getsockname()[1]
     finally:

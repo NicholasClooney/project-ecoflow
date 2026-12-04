@@ -83,6 +83,31 @@ class WebCLIFlows(unittest.TestCase):
             self.assertIn("--no-web", error.getvalue())
             self.assertIn("port may be in use", error.getvalue())
 
+    def test_occupied_port_does_not_consume_recording_name_and_same_name_can_retry(self):
+        with evidence_directory(), socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            args = ["--web-only", "--web-port", str(port), "--output", "captures/retry.jsonl"]
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args, make_keychain=unexpected, run_session=unexpected,
+                     load_primitives=lambda _: object(), output=io.StringIO())
+            self.assertFalse(Path("captures/retry.jsonl").exists())
+            listener.close()
+            async def session(args, expected, codecs, log, **options):
+                log.emit("protocol_stage", status="owned_account_authenticated")
+                log.emit("soc_candidate", authenticated=True, value=73)
+            from types import SimpleNamespace
+            store = lambda: SimpleNamespace(read=lambda: "123", write=unexpected)
+            main(args, make_keychain=store, prompt=unexpected, run_session=session,
+                 load_primitives=lambda _: object(), output=io.StringIO())
+            content = Path("captures/retry.jsonl").read_bytes()
+            self.assertIn(b"soc_candidate", content)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args, make_keychain=store, run_session=unexpected,
+                     load_primitives=lambda _: object(), output=io.StringIO())
+            self.assertEqual(Path("captures/retry.jsonl").read_bytes(), content)
+
     def test_both_cli_modes_share_live_telemetry_and_initial_recording(self):
         for mode in [None, "--web", "--web-only"]:
             with self.subTest(mode=mode), evidence_directory():
@@ -115,6 +140,21 @@ class WebCLIFlows(unittest.TestCase):
 
 
 class WebLifecycleFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_setup_reserves_port_without_publishing_url_until_http_can_respond(self):
+        port, output, prepared = available_port(), io.StringIO(), []
+        def prepare():
+            self.assertEqual(output.getvalue(), "")
+            with socket.socket() as rival:
+                rival.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                with self.assertRaises(OSError):
+                    rival.bind(("127.0.0.1", port))
+            prepared.append(True)
+        async def operation(emit):
+            self.assertEqual(prepared, [True])
+            self.assertEqual(output.getvalue(), f"Web: http://127.0.0.1:{port}/\n")
+            self.assertIn(b"<!doctype html", (await get(port, "/")).lower())
+        await run_web_board(operation, state=BoardState(), port=port, output=output, prepare=prepare)
+
     async def test_browser_reads_current_rec_after_each_toggle_without_another_session(self):
         with evidence_directory():
             state, port, sessions = BoardState(), available_port(), []

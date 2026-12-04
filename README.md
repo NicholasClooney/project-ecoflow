@@ -91,8 +91,13 @@ panel, or prints once in web-only mode.
 
 The board authenticates once and receives until `q`, Esc, Ctrl-C or disconnection, with
 no automatic reconnect. Demo/check never access Bluetooth or Keychain. Live
-mode reuses the unique evidenced device and stores the first hidden numeric
-account ID in macOS Keychain, service `private-keychain-service-redacted`, account
+mode reuses the unique evidenced device. If its Keychain identity is genuinely
+missing, an interactive setup offers hidden entry of a known numeric User ID,
+or explicitly opening the verified local community account tool. Sign in only
+in your browser, then return to the hidden terminal prompt. The CLI never
+accepts email/password or reads browser data. Noninteractive missing identities
+exit with guidance; Keychain denials never trigger setup. The validated numeric
+ID is stored in macOS Keychain, service `private-keychain-service-redacted`, account
 `owned-account-user-id`. Use `--clear-id` or `--replace-id` to manage that item
 and exit; `--temporary-id` prompts without accessing Keychain. Real Keychain
 authorization is verified on your first use. `--output captures/NEW.jsonl`

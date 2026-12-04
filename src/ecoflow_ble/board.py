@@ -9,11 +9,12 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 import textwrap
 import time
 from collections.abc import Mapping
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -22,6 +23,10 @@ from ecoflow_ble.capture import positive_seconds, private_sample_paths
 
 class IdentityCancelled(Exception):
     """Cancellation during synchronous identity preparation, without secret data."""
+
+
+class IdentitySetupError(RuntimeError):
+    """Safe first-use guidance without account or browser response data."""
 
 
 class WebBindError(RuntimeError):
@@ -50,6 +55,48 @@ def interruptible_identity(*, cancelled=lambda: False):
         yield
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+def first_identity(*, prompt, choose, interactive, open_account, output):
+    """Called only after a successful Keychain read reports genuine absence."""
+    from ecoflow_ble.type7_auth import validate_user_id
+    if not interactive():
+        raise IdentitySetupError(
+            "No saved board identity. Run ecoflow-board in an interactive terminal "
+            "to enter your numeric User ID or open the account tool.")
+    print("No saved board identity. Choose a setup method (do not enter credentials here):\n"
+          "  1  I know my numeric User ID; enter it at the hidden prompt\n"
+          "  2  Open the verified local community account tool in my browser\n"
+          "  q  Cancel (or press Ctrl-C)\n"
+          "Choice [1/2/q]: ", end="", file=output, flush=True)
+    try:
+        choice = choose().strip().lower()
+        if choice in {"", "q"}:
+            raise IdentityCancelled()
+        if choice not in {"1", "2"}:
+            raise IdentitySetupError("Choose 1, 2 or q at setup; restart to try again. No identity was saved.")
+        if choice == "2":
+            print("Opening a hash-verified, locally hardened community tool (not an official EcoFlow page).\n"
+                  "Sign in only in your browser, then return here with the numeric User ID.\n"
+                  "This terminal never asks for your email or password or reads browser data.",
+                  file=output, flush=True)
+            try:
+                open_account()
+            except IdentityCancelled:
+                raise
+            except Exception:
+                raise IdentitySetupError(
+                    "Account tool download, verification or opening failed. No identity was saved; "
+                    "run uv run ecoflow-account to retry, or restart and choose 1 with a known numeric ID.") from None
+        print("Enter only the numeric User ID at the hidden prompt; Ctrl-C cancels. "
+              "The q option applies only to the setup menu.", file=output, flush=True)
+        try:
+            return validate_user_id(prompt())
+        except ValueError:
+            raise IdentitySetupError(
+                "Invalid User ID; use 1-32 ASCII digits, not all zero. No identity was saved; restart to retry.") from None
+    except (EOFError, KeyboardInterrupt):
+        raise IdentityCancelled() from None
 
 
 def selected_identity(path, device=None):
@@ -372,24 +419,32 @@ async def run_board(operation, *, state, terminal=None, recording=None, record=N
 
 
 async def run_web_board(operation, *, state, port=8473, live_step_seconds=2,
-                        terminal=None, record=None, output=None):
-    """Serve the same state and single collection on this event loop."""
+                        terminal=None, record=None, output=None, prepare=None):
+    """Reserve loopback before synchronous setup; publish HTTP only when ready."""
     from ecoflow_ble.board_web import serve_board
-    async with AsyncExitStack() as stack:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         try:
-            bound_port = await stack.enter_async_context(serve_board(
-                lambda: state.snapshot(now=time.monotonic()), port=port,
-                live_step_seconds=live_step_seconds))
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", port))
+            listener.listen()
+            listener.setblocking(False)
         except OSError:
             raise WebBindError(
                 f"Cannot listen on http://127.0.0.1:{port}/; the port may be in use. "
                 "Check its owner, choose --web-port PORT or use --no-web.") from None
-        url = f"Web: http://127.0.0.1:{bound_port}/"
-        if terminal is not None:
-            terminal.status_line = url
-        else:
-            print(url, file=output or sys.stdout, flush=True)
-        return await run_board(operation, state=state, terminal=terminal, record=record)
+        # No URL has been advertised and no HTTP requests are accepted yet.
+        # Keep the same socket throughout setup to prevent a bind/start race.
+        if prepare is not None:
+            prepare()
+        async with serve_board(lambda: state.snapshot(now=time.monotonic()),
+                               port=port, live_step_seconds=live_step_seconds,
+                               sock=listener) as bound_port:
+            url = f"Web: http://127.0.0.1:{bound_port}/"
+            if terminal is not None:
+                terminal.status_line = url
+            else:
+                print(url, file=output or sys.stdout, flush=True)
+            return await run_board(operation, state=state, terminal=terminal, record=record)
 
 
 def demo(state, *, now, emit=None):
@@ -416,7 +471,8 @@ def demo(state, *, now, emit=None):
 
 
 def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
-         load_primitives=None, output=None, environment=None):
+         load_primitives=None, output=None, environment=None, choose_identity=None,
+         identity_interactive=None, open_account=None):
     parser = argparse.ArgumentParser(description="Live receive-only P511 board; q, Esc or Ctrl-C stops and disconnects.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="Synthetic offline board; no BLE, identity or Keychain")
@@ -501,6 +557,11 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
     from ecoflow_ble.type7 import reject_wire_debug_logging, run
     from ecoflow_ble.upstream import load_session_primitives
     prompt = prompt or private_user_id
+    def first_prompt():
+        from ecoflow_ble.account_tool import open_account_tool
+        return first_identity(prompt=prompt, choose=choose_identity or sys.stdin.readline,
+            interactive=identity_interactive or (lambda: sys.stdin.isatty() and output.isatty()),
+            open_account=open_account or (lambda: open_account_tool(output=output)), output=output)
     make_keychain = make_keychain or MacKeychain
     try:
         if args.clear_id or args.replace_id:
@@ -523,6 +584,8 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         runner_task = None
         def prepare():
             nonlocal user_id
+            if user_id is not None:
+                return
             # Runner cancels the CLI root, while present collects in a child.
             # Inspect both after installing the handler, before any Keychain or
             # prompt access. A pending root cancellation must not start identity
@@ -532,7 +595,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                     user_id = acquire_identity(read=None, write=None, prompt=prompt, temporary=True)
                 else:
                     store = make_keychain()
-                    user_id = acquire_identity(read=store.read, write=store.write, prompt=prompt)
+                    user_id = acquire_identity(read=store.read, write=store.write, prompt=first_prompt)
 
         async def driver(**kwargs):
             return await encrypted_session(codecs=codecs, serial=expected.serial, user_id=user_id,
@@ -540,6 +603,11 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
 
         async def operation(emit):
             try:
+                # Resolve first-use identity before discovery or any connection.
+                # The existing session prepare seam is retained as an idempotent guard.
+                prepare()
+                if args.output:
+                    recorder.start(path)
                 await (run_session or run)(args, expected, codecs, SimpleNamespace(emit=emit),
                     driver=driver, write_limit=4, mode="p511_live_board", driver_owns_timeout=True, prepare=prepare)
             finally:
@@ -548,22 +616,21 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         with BoardRecorder(state) as recorder:
             if terminal is not None:
                 terminal.on_record = recorder.toggle
-            if args.output:
-                recorder.start(path)
             async def execute():
                 nonlocal runner_task
                 runner_task = asyncio.current_task()
                 if web_enabled:
                     return await run_web_board(operation, state=state, terminal=terminal,
                         record=recorder.emit, port=args.web_port or 8473,
-                        live_step_seconds=args.live_step_seconds, output=output)
+                        live_step_seconds=args.live_step_seconds, output=output, prepare=prepare)
+                prepare()
                 return await run_board(operation, state=state, terminal=terminal,
                                        record=recorder.emit)
             asyncio.run(execute())
     except (KeyboardInterrupt, IdentityCancelled):
         print("Board stopped by user.", file=sys.stderr)
         raise SystemExit(130)
-    except WebBindError as exc:
+    except (WebBindError, IdentitySetupError) as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)
     except CleanupError:

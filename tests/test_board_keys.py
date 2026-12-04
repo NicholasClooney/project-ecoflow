@@ -191,6 +191,8 @@ class KeySequences(unittest.TestCase):
 
     def test_hidden_prompt_owns_input_then_q_closes_capture_and_connection(self):
         with PTY(['-c', LIVE]) as terminal:
+            terminal.until(lambda: b'Choice [1/2/q]: ' in terminal.output)
+            os.write(terminal.master, b'1\n')
             terminal.until(lambda: b'(hidden): ' in terminal.output)
             self.assertNotIn(b'EcoFlow RAPID Pro', terminal.output)
             self.assertTrue(termios.tcgetattr(terminal.slave)[3] & termios.ICANON)

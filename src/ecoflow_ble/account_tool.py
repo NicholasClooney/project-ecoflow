@@ -112,6 +112,17 @@ def prepare_and_open(
     return path
 
 
+def open_account_tool(*, download=download_page, launch=open_page, output=None) -> Path:
+    """Shared verified launcher; accept no credentials and inspect no browser data."""
+    output = output or sys.stdout
+    path = prepare_and_open(download, launch)
+    print(f"Asked macOS to open locally hardened community tool: {path}", file=output)
+    print("If an editor opens, use your trusted browser's File > Open File on that path.", file=output)
+    print("Enter credentials only in that browser page. Do not share credentials or ID.", file=output)
+    print(f"After closing the page, delete this temporary directory: {path.parent}", file=output)
+    return path
+
+
 def main(argv=None, *, download=download_page, launch=open_page) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -127,14 +138,10 @@ def main(argv=None, *, download=download_page, launch=open_page) -> int:
         return 2
     parser.parse_args(args)
     try:
-        path = prepare_and_open(download, launch)
+        open_account_tool(download=download, launch=launch)
     except (OSError, ValueError, HTTPException, subprocess.SubprocessError):
         print("Account tool download, verification, hardening, or opening failed; stopped.")
         return 1
-    print(f"Asked macOS to open locally hardened community tool: {path}")
-    print("If an editor opens, use your trusted browser's File > Open File on that path.")
-    print("Enter credentials only in that browser page. Do not share credentials or ID.")
-    print(f"After closing the page, delete this temporary directory: {path.parent}")
     return 0
 
 

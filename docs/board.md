@@ -20,6 +20,47 @@ two-second cycle are independent. `NO_COLOR=1` disables color and animation;
 interactive terminals still update in place. Redirected/dumb output uses plain
 snapshots and suppresses unchanged frames. Missing or stale readings remain blank.
 
+## First-use identity setup
+
+A saved valid Keychain identity is reused directly. Only a successful Keychain
+query reporting a missing item starts setup, and only when stdin and the output
+terminal are interactive. A locked Keychain, denied access or cancelled system
+authorization stops with its own message; it never opens the account tool.
+Noninteractive missing identities exit immediately with guidance to retry in
+an interactive terminal. `--temporary-id` and `--replace-id` retain their
+explicit hidden-input behavior; they do not launch first-use setup.
+
+The menu offers two choices:
+
+1. **Known numeric User ID:** enter it at the existing hidden prompt.
+2. **Find User ID in a browser:** explicitly authorize the same launcher as
+   `uv run ecoflow-account`. It downloads the fixed audited public HTML,
+   verifies its SHA256 and hardens a private local copy before opening it.
+   This is a community tool, not an official EcoFlow page. Log in only inside
+   your trusted browser, then return to the hidden terminal prompt with the ID.
+
+The launcher prints the temporary local page path and cleanup instructions.
+If macOS opens an editor, open that exact local file in your trusted browser.
+See the [account guide](account.md) for the pinned source, region selection and
+privacy boundaries. The CLI never takes email/password, reads browser storage,
+inspects login responses or copies account data into HTTP snapshots/recordings.
+
+Choose `q` then Enter at the menu, or press Ctrl-C at any setup/hidden-input
+stage, to cancel without saving an identity or starting BLE. EOF also cancels
+terminal input. At the hidden numeric-ID prompt, use Ctrl-C to cancel; `q` is
+only a menu choice. After authentication, the normal q/Esc terminal exit keys
+apply again. Invalid input stops without saving; restart to try again.
+Tool download, verification, hardening or opening failure gives a safe retry
+instruction and exits before prompting for an ID, saving it or starting BLE.
+Identity setup now finishes before discovery; the original session preparation
+callback is idempotent. The loopback port is exclusively reserved first, so an occupied port does not
+launch setup. The same socket becomes the HTTP server after synchronous
+identity preparation succeeds; only then is its usable URL published. The
+reservation closes on setup failure/cancellation. Initial `--output` recording
+opens after HTTP startup and successful identity preparation, before BLE, so
+a failed bind or cancelled setup does not consume a recording file name. Help, `--check` and `--demo` never access
+Keychain or launch the browser/account flow.
+
 ## Private JSONL recordings
 
 Recording starts off unless `--output captures/NEW.jsonl` is supplied. That
@@ -64,7 +105,7 @@ Open <http://127.0.0.1:8473/>. The default command (also `--web`) runs the TUI a
 process and event loop, using one state and one authenticated BLE session.
 `--no-web` runs the TUI without HTTP. After binding, the actual local URL
 appears in the same TUI panel (after authentication, so it does not disturb
-the hidden prompt); web-only mode prints it once immediately.
+the hidden prompt); web-only mode prints it once after identity setup and HTTP startup.
 `--web-only` does not create a terminal UI or keyboard controls; the hidden
 identity prompt and Keychain preparation still run as usual. Stop it with
 Ctrl-C. `--temporary-id` works in both web modes. `--web`, `--web-only` and `--no-web` are
