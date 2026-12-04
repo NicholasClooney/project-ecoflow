@@ -108,7 +108,9 @@ class CollectorDiagnosticFlows(unittest.IsolatedAsyncioTestCase):
                     emit('board_diagnostic', observation=dict(observation(), route='unavailable', length=3,
                          recognized_route=False, parse_failure=True, recordable=False,
                          retained_fields=[], unknown_fields=[]))
-                    self.assertEqual(state.snapshot(now=10), baseline)
+                    current = state.snapshot(now=10)
+                    self.assertGreater(current.pop('recording_bytes'), baseline.pop('recording_bytes'))
+                    self.assertEqual(current, baseline)
                     self.assertFalse(state.debug_visible)
                     emit('soc_candidate', authenticated=True, value=73)
                     emit('phase', status='failed')
@@ -262,7 +264,8 @@ class LiveDriverDiagnosticFlows(unittest.TestCase):
                             self.assertTrue(received.is_set(), 'board driver did not emit diagnostics')
                             if mode == '--web-only':
                                 snapshot = await get(port)
-                                self.assertEqual(set(snapshot), set(BoardState().snapshot(now=0)))
+                                metrics = {'recording_elapsed_seconds', 'recording_bytes'}
+                                self.assertEqual(set(snapshot) - metrics, set(BoardState().snapshot(now=0)) - metrics)
                                 self.assertEqual(snapshot['battery']['soc_percent'], 73)
                                 self.assertTrue(snapshot['recording'])
                                 for forbidden in ['encoded_hex', 'diagnostic', 'observation', 'route']:

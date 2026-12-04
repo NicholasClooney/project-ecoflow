@@ -29,20 +29,24 @@ class Capture:
         self.monotonic = monotonic
         self.start = monotonic()
         self.sequence = 0
+        self.bytes_written = 0
         self.file = None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Exclusive create and private permissions in one syscall, not chmod later.
-        self.file = open(self.path, "x", encoding="utf-8",
+        self.file = open(self.path, "x", encoding="utf-8", newline="\n",
                          opener=lambda path, flags: os.open(path, flags, 0o600))
         return self
 
     def emit(self, kind, **fields):
         record = dict(fields, schema=1, event=kind, timestamp_utc=self.now(),
                       elapsed_s=round(self.monotonic() - self.start, 6), sequence=self.sequence)
-        self.file.write(json.dumps(record, allow_nan=False, sort_keys=True) + "\n")
+        line = json.dumps(record, allow_nan=False, sort_keys=True) + "\n"
+        if self.file.write(line) != len(line):
+            raise OSError("Incomplete capture write")
         self.file.flush()
+        self.bytes_written += len(line.encode("utf-8"))
         self.sequence += 1
         return record
 

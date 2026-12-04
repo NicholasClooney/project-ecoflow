@@ -1,6 +1,7 @@
 """Private, exclusive candidate recordings owned by one board lifecycle."""
 
 from pathlib import Path
+import time
 
 from ecoflow_ble.capture import Capture, default_path
 
@@ -10,11 +11,12 @@ class RecordingError(RuntimeError):
 
 
 class BoardRecorder:
-    def __init__(self, state, *, open_capture=Capture, next_path=None):
+    def __init__(self, state, *, open_capture=Capture, next_path=None, now=time.monotonic):
         self.state = state
         self.open_capture = open_capture
         self.next_path = next_path or (lambda: default_path("board"))
         self.capture = None
+        self.now = now
 
     def __enter__(self):
         return self
@@ -25,6 +27,8 @@ class BoardRecorder:
     def fail(self):
         self.state.recording = False
         self.state.recording_error = True
+        self.state.recording_started_at = None
+        self.state.recording_bytes = None
 
     def start(self, path=None):
         if self.capture is not None:
@@ -38,16 +42,25 @@ class BoardRecorder:
             root.chmod(0o700)
             capture = self.open_capture(target)
             capture.__enter__()
+            self.capture = capture
+            started_at = self.now()
         except Exception:
             self.fail()
+            try:
+                self.close()
+            except RecordingError:
+                pass
             raise RecordingError("Recording could not start; REC is off. Choose a new private destination or retry with r.") from None
-        self.capture = capture
+        self.state.recording_started_at = started_at
+        self.state.recording_bytes = getattr(capture, "bytes_written", 0)
         self.state.recording_error = False
         self.state.recording = True
 
     def close(self):
         capture, self.capture = self.capture, None
         self.state.recording = False
+        self.state.recording_started_at = None
+        self.state.recording_bytes = None
         if capture is not None:
             try:
                 capture.__exit__(None, None, None)
@@ -79,7 +92,9 @@ class BoardRecorder:
         if candidate is None:
             return
         try:
-            return self.capture.emit(event, **candidate)
+            result = self.capture.emit(event, **candidate)
+            self.state.recording_bytes = getattr(self.capture, "bytes_written", 0)
+            return result
         except Exception:
             self.fail()
             try:

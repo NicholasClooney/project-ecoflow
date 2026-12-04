@@ -50,6 +50,8 @@ class BoardState:
         self.connection = "disconnected"
         self.recording = False
         self.recording_error = False
+        self.recording_started_at = None
+        self.recording_bytes = None
         self.debug_visible = False
         self.diagnostics = None
         self.live_step_seconds = 2.0
@@ -103,6 +105,13 @@ class BoardState:
                 if self.last_sample_at is None or received_at > self.last_sample_at:
                     self.last_sample_at = received_at
 
+    def elapsed(self, now: float) -> int | None:
+        """Whole monotonic seconds for the active recorder; UI overrides own no timer."""
+        if (not self.recording or self.recording_error or not _finite(now)
+                or not _finite(self.recording_started_at)):
+            return None
+        return max(0, int(now - self.recording_started_at))
+
     def snapshot(self, *, now: float, recording: bool | None = None) -> dict:
         """Return independent JSON containers with only visible telemetry fields.
 
@@ -125,12 +134,16 @@ class BoardState:
         freshness = "live" if active else "stale" if self.last_sample_at is not None else "waiting"
         if self.connection != "connected":
             freshness = "offline"
+        recording_visible = self.recording if recording is None else bool(recording)
+        elapsed = self.elapsed(now) if recording_visible else None
         return {
             "connection": self.connection,
             "freshness": freshness,
             "sample_age_seconds": (None if self.last_sample_at is None
                                    else float(max(0, now - self.last_sample_at))),
-            "recording": self.recording if recording is None else bool(recording),
+            "recording": recording_visible,
+            "recording_elapsed_seconds": elapsed,
+            "recording_bytes": self.recording_bytes if elapsed is not None else None,
             "battery": {
                 "soc_percent": self._value("cms_batt_soc", now),
                 "state_code": self._value("cms_chg_dsg_state", now),
@@ -158,6 +171,20 @@ def _number(value):
     if value == 0:
         return "0.0"
     return f"{value:.1f}" if abs(value) < 10000 else f"{value:.3g}"
+
+
+def _recording_duration(seconds):
+    hours, remaining = divmod(seconds, 3600)
+    minutes, seconds = divmod(remaining, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes:02}:{seconds:02}"
+
+
+def _recording_size(size):
+    for scale, unit in ((1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")):
+        if size >= scale:
+            value = f"{size / scale:.1f}".rstrip("0").rstrip(".")
+            return f"{value} {unit}"
+    return f"{size} B"
 
 
 def _join(groups, separator="  |  "):
@@ -319,6 +346,10 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         indicator = [("Waiting", "dim")]
     recorder = ([("●", f"rec_{pulse}"), (" REC on", "")] if snapshot["recording"]
                 else [("●", "gray"), (" REC off", "dim")])
+    if snapshot["recording_elapsed_seconds"] is not None:
+        recorder.append((" · " + _recording_duration(snapshot["recording_elapsed_seconds"]), ""))
+    if snapshot["recording_bytes"] is not None:
+        recorder.append((" · " + _recording_size(snapshot["recording_bytes"]), ""))
     if state.recording_error:
         recorder.append((" (recording failed; r retry)", "dim"))
     rows.append(_join([
