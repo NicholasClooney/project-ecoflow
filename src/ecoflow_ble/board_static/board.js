@@ -6,13 +6,16 @@
   const SILENCE_MS = 2500;
   const SAMPLE_STALE_SECONDS = 5;
   const board = document.querySelector(".board");
-  const field = (id, value) => { document.getElementById(id).textContent = value; };
+  const field = (id, value) => {
+    const element = document.getElementById(id);
+    if (element.textContent !== value) element.textContent = value;
+  };
   const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
   const number = (value, digits = 1) => isNumber(value) ? value.toFixed(digits) : UNKNOWN;
   const record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const ports = ["C1", "C2", "C3", "C4"];
   const directions = { in: "↓ 输入", out: "↑ 输出", idle: "空闲" };
-  const labels = { live: "实时", stale: "数据过期", waiting: "等待数据", offline: "设备离线" };
+  const labels = { live: "Live", stale: "Stale", waiting: "Waiting", offline: "Disconnected" };
   const messages = {
     live: "正在接收数据；未知值显示为 —。",
     stale: "数据已过期；下方保留值不是实时读数。",
@@ -21,6 +24,7 @@
   };
   let snapshot = null;
   let receivedAt = 0;
+  let requestElapsedSeconds = 0;
   let transportError = "";
   let active = null;
 
@@ -41,9 +45,6 @@
     const totals = record(data.totals);
     field("soc", number(battery.soc_percent));
     field("charge-limit", number(battery.charge_limit_percent));
-    // Same CMS enum mapping as board_view.render_board; never infer from power.
-    const state = { 1: "放电", 2: "充电" }[battery.state_code] || "未知状态";
-    field("battery-state", Number.isInteger(battery.state_code) ? `${state} · 原码 ${battery.state_code}` : UNKNOWN);
     document.getElementById("battery-fill").style.width = `${isNumber(battery.soc_percent) ? Math.max(0, Math.min(100, battery.soc_percent)) : 0}%`;
     field("total-input", number(totals.input_w));
     field("total-output", number(totals.output_w));
@@ -57,7 +58,6 @@
       field(`${port}-amps`, number(value.amps, 2));
     }
     field("connection", { connected: "已连接", connecting: "连接中", disconnected: "未连接" }[data.connection] || UNKNOWN);
-    field("recording", typeof data.recording === "boolean" ? (data.recording ? "记录中" : "未记录") : UNKNOWN);
     field("updated", new Date().toLocaleTimeString("zh-CN", { hour12: false }));
   }
 
@@ -65,13 +65,25 @@
     const elapsed = receivedAt ? Math.max(0, Date.now() - receivedAt) : 0;
     let freshness = snapshot ? snapshot.freshness : "waiting";
     if (!Object.hasOwn(labels, freshness)) freshness = "stale";
-    const age = snapshot?.sample_age_seconds;
-    if (freshness === "live" && (!isNumber(age) || age < 0 || age + elapsed / 1000 > SAMPLE_STALE_SECONDS)) freshness = "stale";
+    const reportedAge = snapshot?.sample_age_seconds;
+    const age = isNumber(reportedAge) && reportedAge >= 0 ? reportedAge + requestElapsedSeconds + elapsed / 1000 : null;
+    if (freshness === "live" && (snapshot.connection !== "connected" || age === null || age > SAMPLE_STALE_SECONDS)) freshness = "stale";
     if (transportError || (receivedAt && elapsed > SILENCE_MS)) freshness = "stale";
     board.dataset.freshness = freshness;
-    field("freshness", labels[freshness]);
+    const status = transportError ? "Disconnected" : freshness === "stale" && age !== null ? `Stale · ${Math.floor(age)}s` : labels[freshness];
+    field("freshness", status);
     field("notice", transportError || messages[freshness]);
-    field("sample-age", isNumber(age) && age >= 0 ? `${(age + elapsed / 1000).toFixed(1)} 秒` : UNKNOWN);
+    document.getElementById("sample-age-row").hidden = freshness === "live";
+    field("sample-age", age === null || freshness === "live" ? UNKNOWN : `${Math.floor(age)} 秒`);
+    const recordingKnown = snapshot?.connection === "connected" && snapshot.freshness !== "waiting" && age !== null && !transportError && elapsed <= SILENCE_MS && typeof snapshot.recording === "boolean";
+    const recording = recordingKnown ? (snapshot.recording ? "on" : "off") : "unknown";
+    document.getElementById("recording").dataset.recording = recording;
+    field("recording", `REC ${recordingKnown ? recording : UNKNOWN}`);
+    const code = record(snapshot?.battery).state_code;
+    // 0 was confirmed with every input/output unplugged; 1/2 match the CMS enum.
+    // Never present a retained state as a current idle/charging/discharging state.
+    const state = freshness === "live" ? ({ 0: "空闲", 1: "放电", 2: "充电" }[code] || "未知状态") : labels[freshness];
+    field("battery-state", Number.isInteger(code) ? `${state} · 原码 ${code}` : UNKNOWN);
   }
 
   async function poll() {
@@ -89,9 +101,11 @@
       if (!response.ok) throw new Error("HTTP");
       const data = await response.json();
       if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(labels, data.freshness)) throw new Error("snapshot");
-      if (controller.signal.aborted) return;
+      const completed = Date.now();
+      if (controller.signal.aborted || completed - started >= TIMEOUT_MS) throw new Error("timeout");
       snapshot = data;
-      receivedAt = Date.now();
+      receivedAt = completed;
+      requestElapsedSeconds = Math.max(0, completed - started) / 1000;
       transportError = "";
       renderValues(data);
     } catch {

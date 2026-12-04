@@ -19,7 +19,7 @@ h2 { font-size: 14px; font-weight: 600; }
 .heading p { margin-top: 3px; font-size: 13px; color: var(--muted); }
 .status, .demo { padding: 6px 10px; border-radius: 6px; font-size: 13px; font-weight: 650; }
 .status { margin-left: auto; background: #dde6ef; }
-.status::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: currentColor; }
+.status::before, #recording::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: currentColor; }
 .demo { background: #fff0bd; color: #6b4b00; }
 [hidden] { display: none !important; }
 .notice { font-size: 13px; line-height: 1.6; padding: 10px 0 14px; min-height: 44px; color: var(--muted); }
@@ -73,4 +73,14 @@ dd { overflow-wrap: anywhere; text-align: right; }
   .battery-details dd { text-align: left; margin-top: 3px; }
   .footer dl { grid-template-columns: 1fr; gap: 9px; }
   .demo { order: 3; }
+}
+
+/* Only status dots move; text and measurements remain still. */
+@keyframes status-breathe { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
+.board[data-freshness="live"] .status::before { animation: status-breathe 2s ease-in-out infinite; }
+#recording::before { background: #778896; }
+#recording[data-recording="on"]::before { background: #c6383d; animation: status-breathe 2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .board[data-freshness="live"] .status::before,
+  #recording[data-recording="on"]::before { animation: none; }
 }

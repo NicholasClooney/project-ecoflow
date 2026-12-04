@@ -13,7 +13,7 @@
     <header class="heading">
       <div><h1>RAPID Pro</h1><p>电源实时面板</p></div>
       <span id="demo" class="demo" hidden>DEMO · 示例</span>
-      <span id="freshness" class="status" role="status">等待数据</span>
+      <span id="freshness" class="status" role="status">Waiting</span>
     </header>
     <p id="notice" class="notice">正在获取快照；未知值显示为 —。</p>
     <section class="overview" aria-label="电池与总功率">
@@ -38,8 +38,8 @@
     <footer class="footer">
       <dl>
         <div><dt>连接</dt><dd id="connection">—</dd></div>
-        <div><dt>记录</dt><dd id="recording">—</dd></div>
-        <div><dt>数据年龄</dt><dd id="sample-age">—</dd></div>
+        <div><dt>记录</dt><dd id="recording" data-recording="unknown">REC —</dd></div>
+        <div id="sample-age-row"><dt>数据年龄</dt><dd id="sample-age">—</dd></div>
         <div><dt>快照更新</dt><dd id="updated">—</dd></div>
       </dl>
       <p>每秒刷新 · 只读监测</p>
