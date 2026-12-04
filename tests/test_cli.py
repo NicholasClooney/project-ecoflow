@@ -15,6 +15,7 @@ class InstalledCommandTests(unittest.TestCase):
             "ecoflow-inspect": "protocol", "ecoflow-type7": "type7",
             "ecoflow-type7-session": "type7_auth", "ecoflow-account": "account_tool",
             "ecoflow-battery-sample": "battery_sample", "ecoflow-sample": None,
+            "ecoflow-board": "board",
         }
         env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
         with tempfile.TemporaryDirectory() as directory:
@@ -29,6 +30,21 @@ class InstalledCommandTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn("usage:", result.stdout)
                         self.assertEqual(result.stderr, "")
+
+    def test_installed_board_demo_works_narrow_and_without_color_outside_repository(self):
+        env = dict(os.environ, NO_COLOR="1")
+        env.pop("PYTHONPATH", None)
+        with tempfile.TemporaryDirectory() as directory:
+            for invocation in [[str(Path(sys.executable).parent / "ecoflow-board")],
+                               [sys.executable, "-m", "ecoflow_ble.board"]]:
+                result = subprocess.run(invocation + ["--demo", "--width", "24"], cwd=directory,
+                                        env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("DEMO", result.stdout)
+                self.assertNotIn("\033", result.stdout)
+                self.assertEqual(result.stderr, "")
+                self.assertTrue(all(len(line) <= 24 for line in result.stdout.splitlines()))
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_installed_account_command_rejects_private_arguments_without_echo(self):
         with tempfile.TemporaryDirectory() as directory:

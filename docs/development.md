@@ -20,6 +20,7 @@ validated dependency set.
 | `ecoflow-sample` | `ecoflow_ble.type7_auth:sample_main` |
 | `ecoflow-battery-sample` | `ecoflow_ble.battery_sample:main` |
 | `ecoflow-account` | `ecoflow_ble.account_tool:main` |
+| `ecoflow-board` | `ecoflow_ble.board:main` |
 
 Each module with a `main` entry also supports `python -m MODULE` after
 installation. `python -m ecoflow_ble.type7_auth` retains the diagnostic's offline
@@ -84,4 +85,5 @@ The wheel contains only the application package and distribution metadata.
 The sdist also includes public documentation and root build metadata; tests,
 captures, local drafts, environments and dependency checkouts are excluded.
 No upstream source/table or account HTML is redistributed. The caller still
-supplies `--upstream` explicitly for Type7 operations.
+supplies `--upstream` explicitly for Type7 operations, except the board's local
+default `captures/ha-ef-ble`.

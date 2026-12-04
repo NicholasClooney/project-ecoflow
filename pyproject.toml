@@ -21,6 +21,7 @@ ecoflow-type7-session = "ecoflow_ble.type7_auth:main"
 ecoflow-sample = "ecoflow_ble.type7_auth:sample_main"
 ecoflow-account = "ecoflow_ble.account_tool:main"
 ecoflow-battery-sample = "ecoflow_ble.battery_sample:main"
+ecoflow-board = "ecoflow_ble.board:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

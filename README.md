@@ -63,6 +63,25 @@ working directory. Output files are private and never overwrite an existing
 capture. See [sampling and evidence](docs/sampling.md) for defaults and comparison
 procedures.
 
+For a live terminal board, reuse `captures/selected-scan.jsonl` and the pinned
+checkout at `captures/ha-ef-ble` (override with `--evidence` and `--upstream`):
+
+```sh
+uv run --extra type7 ecoflow-board --demo --width 32
+uv run --extra type7 ecoflow-board --check
+uv run --extra type7 ecoflow-board
+```
+
+The board authenticates once and receives until Ctrl-C or disconnection, with
+no automatic reconnect. Demo/check never access Bluetooth or Keychain. Live
+mode reuses the unique evidenced device and stores the first hidden numeric
+account ID in macOS Keychain, service `private-keychain-service-redacted`, account
+`owned-account-user-id`. Use `--clear-id` or `--replace-id` to manage that item
+and exit; `--temporary-id` prompts without accessing Keychain. Real Keychain
+authorization is verified on your first use. `--output captures/NEW.jsonl`
+optionally records private allowlisted candidates; IDs and keys are excluded.
+`NO_COLOR=1` disables color; redirected output is plain text.
+
 The other installed commands are `ecoflow-type7` (public-key diagnostic),
 `ecoflow-type7-session` (encrypted diagnostic), and `ecoflow-account` (local
 account-ID helper). Both diagnostics default to offline validation. If you need
@@ -82,9 +101,9 @@ uv run python -m ecoflow_ble.account_tool --help
 - P511 telemetry is emitted as **candidate/unverified**. A successful command
   does not validate field meanings, port mapping, signs, units or App agreement.
   Missing values stay absent/unknown. See the [validation records](docs/validation/README.md).
-- Type7 sampling is bounded to one connection and authentication, with no
-  reconnect, control, binding, firmware, ACK or time-sync writes. No TUI or
-  continuous Type7 monitoring is implemented.
+- Type7 uses one connection and authentication, with no reconnect, control,
+  binding, firmware, ACK or time-sync writes. The sampler retains its 20-second
+  default; only the board receives continuously.
 - Standard Battery Service capture is available only when the device exposes
   one readable Battery Level; it supplies integer SOC only. If macOS requests
   pairing, cancel and stop. See [troubleshooting](docs/troubleshooting.md).
