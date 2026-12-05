@@ -175,7 +175,7 @@ class HistoryModelTests(unittest.TestCase):
         self.history.observe("connection", {"state": "private"}, monotonic=10000, utc=1102)
         self.history.observe("soc_candidate", None, monotonic=10000, utc=1102)
         self.history.tick(monotonic=102, utc=1102)
-        self.sample(101.5, value=99)
+        self.sample(100.5, value=99)
         self.sample(103)
         self.close(104)
         self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 2)
@@ -336,6 +336,115 @@ class HistoryModelTests(unittest.TestCase):
         self.assertEqual(self.windows[-1]["utc"], 1114)
         self.assertEqual(self.windows[-1]["duration_s"], 2)
         self.assertEqual(self.windows[-1]["input_wh"], .01)
+
+    def test_idle_snapshots_update_one_window_after_queued_samples_and_deduplicate_final(self):
+        rows, writes, events = {}, [], []
+        def upsert(row):
+            rows[row["window_id"]] = row
+            writes.append(row)
+        history = HistoryAggregator(upsert, events.append)
+        history.observe("connection", {"state": "connected"}, monotonic=0, utc=1000)
+        def observe(at, value=36):
+            history.observe("power_candidate", {"authenticated": True, "readings": [
+                {"field": "pow_in_sum_w", "value": value}]}, monotonic=at, utc=1000 + at)
+        for at in (0, 1, 3):
+            observe(at)
+        history.tick(monotonic=14, utc=1014)
+        self.assertEqual(rows, {})
+        history.tick(monotonic=16, utc=1016)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(list(rows), [0])
+        self.assertEqual(rows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 3)
+        self.assertEqual(rows[0]["input_wh"], .03)
+        for at in (17, 18, 100, 10000):
+            history.tick(monotonic=at, utc=1000 + at)
+        self.assertEqual(len(writes), 1)
+        # A real frame received at t=4 was queued behind the wall-clock ticks.
+        observe(4, value=0)
+        self.assertEqual(events[-1]["event"], "input_zero")
+        self.assertEqual(events[-1]["utc"], 1004)
+        history.tick(monotonic=10001, utc=11001)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(list(rows), [0])
+        self.assertEqual(rows[0]["input_wh"], .04)
+        self.assertEqual(rows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 4)
+        history.close(monotonic=10002, utc=11002)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(rows), 1)
+
+    def test_queued_disconnect_shortens_snapshot_and_reconnect_never_reuses_id(self):
+        rows, writes, events = {}, [], []
+        def upsert(row):
+            rows[row["window_id"]] = row
+            writes.append(row)
+        history = HistoryAggregator(upsert, events.append)
+        def connection(state, at, utc):
+            history.observe("connection", {"state": state}, monotonic=at, utc=utc)
+        def sample(at, utc):
+            history.observe("power_candidate", {"authenticated": True, "readings": [
+                {"field": "pow_in_sum_w", "value": 36}]}, monotonic=at, utc=utc)
+        connection("connected", 0, 1000)
+        sample(1, 1001)
+        sample(3, 1003)
+        history.tick(monotonic=16, utc=1016)
+        self.assertEqual(rows[0]["duration_s"], 10)
+        connection("disconnected", 4, 1004)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual((rows[0]["utc"], rows[0]["duration_s"], rows[0]["partial"]), (1000, 4, True))
+        self.assertEqual(rows[0]["input_wh"], .02)
+        # A wall-clock adjustment makes the next connection reuse the old UTC.
+        connection("connected", 5, 1000)
+        sample(6, 1001)
+        sample(7, 1002)
+        history.close(monotonic=8, utc=1003)
+        self.assertEqual(list(rows), [0, 1])
+        self.assertEqual([row["utc"] for row in rows.values()], [1000, 1000])
+        self.assertEqual(rows[1]["duration_s"], 3)
+        self.assertEqual(rows[1]["input_wh"], .01)
+
+    def test_observed_watermark_finalizes_snapshot_once_and_rejects_older_overwrite(self):
+        rows, writes = {}, []
+        def upsert(row):
+            rows[row["window_id"]] = row
+            writes.append(row)
+        history = HistoryAggregator(upsert, lambda row: None)
+        history.observe("connection", {"state": "connected"}, monotonic=0, utc=1000)
+        def sample(at):
+            history.observe("power_candidate", {"authenticated": True, "readings": [
+                {"field": "pow_in_sum_w", "value": 36}]}, monotonic=at, utc=1000 + at)
+        sample(1)
+        sample(3)
+        history.tick(monotonic=16, utc=1016)
+        sample(15)  # Trusted receipt time can now finalize the old window.
+        sample(4)   # This really is older than an already processed observation.
+        history.tick(monotonic=26, utc=1026)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(list(rows), [0, 1])
+        self.assertEqual(rows[0]["input_wh"], .02)
+        self.assertIsNone(rows[1]["input_wh"])
+        history.close(monotonic=30, utc=1030)
+        self.assertEqual(len(writes), 2)
+
+    def test_late_fresh_pair_corrects_a_published_window_across_its_boundary(self):
+        rows, writes = {}, []
+        def upsert(row):
+            rows[row["window_id"]] = row
+            writes.append(row)
+        history = HistoryAggregator(upsert, lambda row: None)
+        history.observe("connection", {"state": "connected"}, monotonic=0, utc=1000)
+        for at in (9, 11):
+            history.observe("power_candidate", {"authenticated": True, "readings": [
+                {"field": "pow_in_sum_w", "value": 36}]}, monotonic=at, utc=1000 + at)
+            history.tick(monotonic=at + 7, utc=1007 + at)
+        self.assertEqual(len(writes), 2)
+        self.assertIsNone(writes[0]["input_wh"])
+        self.assertEqual(rows[0]["input_wh"], .01)
+        history.close(monotonic=12, utc=1012)
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(list(rows), [0, 1])
+        self.assertEqual([row["input_wh"] for row in rows.values()], [.01, .01])
+        self.assertEqual([row["fields"]["pow_in_sum_w"]["coverage_s"] for row in rows.values()], [1, 1])
 
     def test_empty_close_and_repeated_close_are_safe(self):
         windows, events = [], []

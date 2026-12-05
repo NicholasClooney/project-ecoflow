@@ -91,15 +91,19 @@ class HistoryAggregator:
     board candidate shape and ``authenticated=True``. Missing fields (including
     empty readings/presence=False) do not refresh or erase another field's sample.
     A malformed known field breaks only that field's continuity. Unknown data is
-    never copied. Timestamps must be finite, UTC must be nonnegative, and calls
-    must arrive in monotonic order. Late/invalid observations are ignored.
+    never copied. Timestamps must be finite, UTC must be nonnegative, and
+    observations must arrive in receipt-time order. Observations older than
+    the latest observation are ignored; timer ticks never move that watermark.
 
     Disconnect settles pending windows immediately; reconnect starts a new
-    window at its connection time. Completed windows are delayed five seconds
-    so a valid pair crossing their
-    boundary can be split before writing. Empty windows are omitted. UTC window
-    labels use the connection UTC/monotonic anchor, so wall-clock jumps cannot change
-    durations or integration. Event UTC is the observation's supplied UTC.
+    window at its connection time. Windows become publishable five seconds
+    after their end. Timer publications retain the measured state for queued
+    observations to correct; only receipt-time progress or disconnect/close
+    finalizes them. The sink must upsert by a session-scoped ``window_id``.
+    Identical snapshots and final versions are not written again. Empty windows
+    are omitted. UTC labels use the connection UTC/monotonic anchor, so wall-clock
+    jumps cannot change durations or integration. Event UTC is supplied by the
+    observation. The sink enforces retention on both snapshots and events.
     """
 
     def __init__(self, write_window, write_event):
@@ -112,6 +116,9 @@ class HistoryAggregator:
         self._samples = {}
         self._reported_states = {}
         self._windows = {}
+        self._window_ids = {}
+        self._published = {}
+        self._next_window_id = 0
         self._closed = False
 
     def _advance(self, monotonic, utc):
@@ -209,7 +216,11 @@ class HistoryAggregator:
         return index
 
     def _metric(self, index, field, value):
-        window = self._windows.setdefault(index, {})
+        if index not in self._windows:
+            self._windows[index] = {}
+            self._window_ids[index] = self._next_window_id
+            self._next_window_id += 1
+        window = self._windows[index]
         if field not in window:
             window[field] = _Metric(value, value, value)
         return window[field]
@@ -228,7 +239,7 @@ class HistoryAggregator:
         self._samples = {field: sample for field, sample in self._samples.items()
                          if at - sample.at <= MAX_SAMPLE_GAP_SECONDS}
 
-    def _flush(self, at, *, closing=False):
+    def _flush(self, at, *, closing=False, snapshot=False):
         for index in sorted(self._windows):
             start = self._boundary(index)
             if not closing and at < self._boundary(index + 1) + MAX_SAMPLE_GAP_SECONDS:
@@ -238,12 +249,19 @@ class HistoryAggregator:
             def energy(field):
                 metric = metrics.get(field)
                 return metric.area / 3600 if metric and metric.coverage else None
-            self._write_window({"utc": self._utc_origin + index * WINDOW_SECONDS,
-                                "duration_s": duration, "partial": duration < WINDOW_SECONDS,
-                                "fields": {field: metric.row() for field, metric in sorted(metrics.items())},
-                                "input_wh": energy("pow_in_sum_w"),
-                                "output_wh": energy("pow_out_sum_w")})
-            del self._windows[index]
+            row = {"window_id": self._window_ids[index],
+                   "utc": self._utc_origin + index * WINDOW_SECONDS,
+                   "duration_s": duration, "partial": duration < WINDOW_SECONDS,
+                   "fields": {field: metric.row() for field, metric in sorted(metrics.items())},
+                   "input_wh": energy("pow_in_sum_w"),
+                   "output_wh": energy("pow_out_sum_w")}
+            if row != self._published.get(index):
+                self._write_window(row)
+                self._published[index] = row
+            if not snapshot:
+                del self._windows[index]
+                del self._window_ids[index]
+                self._published.pop(index, None)
 
     def invalidate(self, fields, *, monotonic, utc):
         """Break known fields' sampling/edge baselines without writing rows.
@@ -266,9 +284,13 @@ class HistoryAggregator:
                     self._reported_states.pop(field, None)
 
     def tick(self, *, monotonic, utc):
-        if self._origin is not None and self._advance(monotonic, utc):
-            self._flush(monotonic)
-            self._expire(monotonic)
+        """Publish measured snapshots without claiming the input queue drained."""
+        if (self._closed or self._origin is None or not _finite(monotonic)
+                or not _finite(utc) or utc < 0 or monotonic < self._latest):
+            return
+        # Receipt-time progress releases old windows in observe(), keeping at
+        # most two pending windows. A silent timer adds no windows or samples.
+        self._flush(monotonic, snapshot=True)
 
     def close(self, *, monotonic, utc):
         if self._advance(monotonic, utc):
