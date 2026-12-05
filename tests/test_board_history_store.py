@@ -2,6 +2,7 @@
 
 import os
 import multiprocessing
+import fcntl
 from pathlib import Path
 import sqlite3
 import stat
@@ -34,7 +35,16 @@ def concurrent_writer(root, identity, barrier, results):
                 store.write_event(event(1000 + index))
                 if index % 5 == 0:
                     store.write_window(window(1000 + index))
-            results.put((identity, store.status()["event_count"], store.status()["window_count"]))
+            device = store.device_id
+        # Accepted rows may briefly be queued during contention. The durability
+        # contract is checked after successful close, against the actual DB.
+        connection = sqlite3.connect(Path(root) / DATABASE)
+        try:
+            events = connection.execute("SELECT count(*) FROM events WHERE device=?", (device,)).fetchone()[0]
+            windows = connection.execute("SELECT count(*) FROM windows WHERE device=?", (device,)).fetchone()[0]
+            results.put((identity, events, windows))
+        finally:
+            connection.close()
     except Exception as error:
         results.put((identity, type(error).__name__, str(error)))
         raise
@@ -172,6 +182,78 @@ else:
             self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
         finally:
             connection.close()
+
+    def test_temporary_contention_buffers_fifo_then_idle_tick_persists_revisions(self):
+        with self.open() as store:
+            with (self.root / ".write.lock").open("rb") as blocker:
+                fcntl.flock(blocker, fcntl.LOCK_EX)
+                store.write_window(dict(window(soc=70), window_id=0))
+                store.write_event(event())
+                store.write_window(dict(window(soc=65), window_id=0))
+                self.assertEqual(store.status()["pending_writes"], 3)
+                self.assertEqual(store.status()["window_count"], 0)
+                self.assertIsNone(store.status()["error"])
+                self.assertTrue(store.status()["enabled"])
+            # This is within the 60-second cleanup interval: pending writes
+            # must still be retried by every idle maintenance tick.
+            store.maintain()
+            self.assertEqual(store.status()["pending_writes"], 0)
+            self.assertEqual(store.status()["window_count"], 1)
+            self.assertEqual(store.status()["event_count"], 1)
+        row = next(row for row in query_history(self.root, 1000, 1010) if row["kind"] == "window")
+        self.assertEqual(row["cms_batt_soc.last"], 65)
+
+    def test_close_drains_accepted_rows_after_contention_ends(self):
+        store = self.open()
+        with (self.root / ".write.lock").open("rb") as blocker:
+            fcntl.flock(blocker, fcntl.LOCK_EX)
+            for index in range(20):
+                store.write_event(event(1000 + index))
+            self.assertEqual(store.status()["pending_writes"], 20)
+        store.close()
+        with self.open() as restarted:
+            self.assertEqual(restarted.status()["event_count"], 20)
+
+    def test_close_reports_unpersisted_buffer_and_releases_device_lock(self):
+        store = self.open()
+        with (self.root / ".write.lock").open("rb") as blocker:
+            fcntl.flock(blocker, fcntl.LOCK_EX)
+            store.write_event(event())
+            with self.assertRaisesRegex(HistoryStoreError, "buffered records could not be persisted"):
+                store.close()
+        self.assertFalse(store.status()["enabled"])
+        self.assertIsNotNone(store.status()["error"])
+        store.close()
+        with self.open() as restarted:
+            self.assertEqual(restarted.status()["event_count"], 0)
+
+    def test_buffer_capacity_failure_is_visible_and_accepted_rows_are_not_lost(self):
+        store = self.open()
+        with (self.root / ".write.lock").open("rb") as blocker:
+            fcntl.flock(blocker, fcntl.LOCK_EX)
+            for index in range(256):
+                store.write_event(event(1000 + index))
+            with self.assertRaisesRegex(HistoryStoreError, "buffer is full"):
+                store.write_event(event(2000))
+            self.assertEqual(store.status()["pending_writes"], 256)
+            self.assertFalse(store.status()["enabled"])
+        with self.assertRaisesRegex(HistoryStoreError, "buffer is full"):
+            store.close()
+        with self.open() as restarted:
+            self.assertEqual(restarted.status()["event_count"], 256)
+
+    def test_buffered_rows_recheck_retention_at_commit_time(self):
+        with self.open() as store:
+            with (self.root / ".write.lock").open("rb") as blocker:
+                fcntl.flock(blocker, fcntl.LOCK_EX)
+                store.write_window(dict(window(), window_id=0))
+                store.write_event(event())
+                self.clock[0] += RETENTION_SECONDS + 11
+            store.maintain()
+            self.assertEqual(store.status()["pending_writes"], 0)
+            self.assertEqual(store.status()["window_count"], 0)
+            self.assertEqual(store.status()["event_count"], 0)
+            self.assertIsNone(store.status()["error"])
 
     def test_pinned_reader_defers_batched_expiry_then_idle_ticks_resume(self):
         for startup in (False, True):

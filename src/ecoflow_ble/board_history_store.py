@@ -6,6 +6,7 @@ short transactions; per-device advisory locks reject duplicate board writers.
 """
 
 import fcntl
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -29,6 +30,10 @@ WAL_LIMIT = 4 * 1024 * 1024
 WAL_RESERVE = 1024 * 1024
 DELETE_BATCH = 16
 MAINTENANCE_BATCHES = 16
+PENDING_ROWS = 256
+PENDING_BYTES = 2 * 1024 * 1024
+CALLBACK_BUDGET = 0.01
+CLOSE_BUDGET = 2.0
 # This order is the on-disk v1 format. Append/change only with a schema migration.
 FIELDS = (
     "cms_batt_soc", "cms_batt_temp", "bms_min_cell_temp", "bms_max_cell_temp",
@@ -171,11 +176,15 @@ def _private_metadata(path):
 
 
 class HistoryStore:
-    """Open on construction; close is idempotent. Errors latch in status().
+    """Open on construction; close is idempotent. Permanent errors latch.
 
     Call maintain() on idle board ticks too. It checks wall time at most once
     per minute, deletes expired rows for all devices, and checkpoints without
     waiting for readers. Freed SQLite pages are reused by subsequent windows.
+    A short writer conflict buffers validated rows in FIFO order (at most 256
+    rows / 2 MiB serialized data). Every write/tick shares one 10 ms lock-wait
+    budget; status().pending_writes exposes pending durability. Close spends at
+    most two seconds draining, then either succeeds or reports a fixed failure.
     """
 
     def __init__(self, directory, device_identity, *, now=time.time, connect=sqlite3.connect):
@@ -190,6 +199,8 @@ class HistoryStore:
         self._error = None
         self._last_maintenance = None
         self._maintenance_pending = False
+        self._pending = deque()
+        self._pending_bytes = 0
         self._session = secrets.token_hex(16)
         try:
             _prepare_directory(self.directory)
@@ -299,8 +310,9 @@ class HistoryStore:
         raise HistoryStoreError(message) from None
 
     @contextmanager
-    def _writer(self, *, wait=True):
-        deadline = time.monotonic() + (0.05 if wait else 0)
+    def _writer(self, *, wait=True, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + (0.05 if wait else 0)
         while True:
             try:
                 fcntl.flock(self._write_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -324,16 +336,46 @@ class HistoryStore:
                 self._fail("History paused: a reader is preventing bounded WAL storage; close the reader and restart")
         return True
 
-    def _write(self, sql, values):
-        self._require_open()
+    def _flush_pending(self, *, deadline):
+        if not self._pending:
+            return
         try:
-            self.maintain()
-            with self._writer():
-                self._wal_guard()
-                self._connection.execute(sql, values)
-                self._secure_sidecars()
+            with self._writer(deadline=deadline):
+                for _ in range(16):
+                    if not self._pending or time.monotonic() >= deadline:
+                        return
+                    sql, values, expires, size = self._pending[0]
+                    instant = self._now()
+                    _number(instant, minimum=0)
+                    if expires >= instant:
+                        self._wal_guard()
+                        self._connection.execute(sql, values)
+                    # Remove only a committed or expired operation. In particular
+                    # FIFO keeps a later revision from being overwritten by an
+                    # older buffered snapshot of the same logical window.
+                    self._pending.popleft()
+                    self._pending_bytes -= size
+                    self._secure_sidecars()
+        except HistoryStoreBusy:
+            return
         except (OSError, sqlite3.Error):
             self._fail("History write failed; check free space and storage health, then restart")
+
+    def _write(self, sql, values, *, expires):
+        self._require_open()
+        # Values have already crossed the fixed schema validator and are now
+        # immutable strings/numbers. Bound both count and serialized content.
+        size = len(sql) + sum(len(value) if type(value) is str else 8 for value in values)
+        retried = False
+        if len(self._pending) >= PENDING_ROWS or self._pending_bytes + size > PENDING_BYTES:
+            self.maintain()
+            retried = True
+        if len(self._pending) >= PENDING_ROWS or self._pending_bytes + size > PENDING_BYTES:
+            self._fail("History write buffer is full; recording stopped before accepting more data")
+        self._pending.append((sql, values, expires, size))
+        self._pending_bytes += size
+        if not retried:
+            self.maintain()
 
     def write_window(self, row):
         packed = encode_window(row)
@@ -350,7 +392,8 @@ class HistoryStore:
         self._write(sql, (self.device_id, self._session, float(row["utc"]),
                     float(row["duration_s"]), row["partial"], packed,
                     None if row["input_wh"] is None else float(row["input_wh"]),
-                    None if row["output_wh"] is None else float(row["output_wh"]), row.get("window_id")))
+                    None if row["output_wh"] is None else float(row["output_wh"]), row.get("window_id")),
+                    expires=row["utc"] + row["duration_s"] + RETENTION_SECONDS)
 
     def write_event(self, row):
         validate_event(row)
@@ -363,10 +406,15 @@ class HistoryStore:
             return value
         self._write("INSERT INTO events(device,session,utc,event,field,previous,value,initial) "
                     "VALUES(?,?,?,?,?,?,?,?)", (self.device_id, self._session, float(row["utc"]),
-                    row["event"], row.get("field"), scalar(row.get("previous")), scalar(row.get("value")), row["initial"]))
+                    row["event"], row.get("field"), scalar(row.get("previous")), scalar(row.get("value")), row["initial"]),
+                    expires=row["utc"] + RETENTION_SECONDS)
 
     def maintain(self, *, complete=False):
         self._require_open()
+        deadline = time.monotonic() + CALLBACK_BUDGET
+        self._flush_pending(deadline=deadline)
+        if self._pending:
+            return
         instant = self._now()
         _number(instant, minimum=0)
         if self._last_maintenance is not None and 0 <= instant - self._last_maintenance < 60:
@@ -376,6 +424,8 @@ class HistoryStore:
         try:
             for table, age in (("windows", "utc + duration_s"), ("events", "utc")):
                 while True:
+                    if not complete and time.monotonic() >= deadline:
+                        return
                     with self._writer(wait=False):
                         ids = [row[0] for row in self._connection.execute(
                             f"SELECT id FROM {table} WHERE {age} < ? LIMIT ?",
@@ -408,6 +458,7 @@ class HistoryStore:
                       error=self._error, bytes=0, window_count=0, event_count=0,
                       first_utc=None, last_utc=None, retention_days=7)
         result["maintenance_pending"] = self._maintenance_pending
+        result["pending_writes"] = len(self._pending)
         try:
             for suffix in ("", "-wal", "-shm"):
                 path = Path(str(self.path) + suffix)
@@ -442,7 +493,18 @@ class HistoryStore:
         if self._connection is None:
             return
         try:
+            deadline = time.monotonic() + CLOSE_BUDGET
+            while self._pending and time.monotonic() < deadline:
+                self._flush_pending(deadline=min(deadline, time.monotonic() + CALLBACK_BUDGET))
+                if self._pending:
+                    time.sleep(0.001)
+            if self._pending:
+                self._error = "History close failed: buffered records could not be persisted"
             self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except HistoryStoreError:
+            # Preserve the specific fixed failure, release every lock below,
+            # and report it to the caller instead of pretending exit succeeded.
+            pass
         except sqlite3.Error:
             self._error = "History checkpoint failed; check storage health"
         finally:
