@@ -21,6 +21,7 @@ _SPEC.loader.exec_module(web)
 
 def sample(**changes):
     result = {
+        "history": {"enabled": False, "error": False, "retention_days": 7, "bytes": None},
         "connection": "connected", "freshness": "live", "sample_age_seconds": 0.25,
         "discharge_count": 0, "discharge_total_seconds": 0,
         "recording": False,

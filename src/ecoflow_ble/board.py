@@ -315,12 +315,26 @@ def candidate_event(event, data):
     return candidate
 
 
-async def collect_board(operation, *, state, now=time.monotonic, record=None):
+async def collect_board(operation, *, state, now=time.monotonic, utc=time.time,
+                        sleep=asyncio.sleep, record=None):
     """Collect one authenticated session independently of any UI, on this loop."""
     from ecoflow_ble.board_diagnostics import BoardDiagnostics, recordable_observation, validate_observation
     if state.diagnostics is None:
         state.diagnostics = BoardDiagnostics()
     cleanup_unconfirmed = False
+    history = state.history
+
+    def connection(value, instant):
+        previous = state.connection
+        state.set_connection(value, now=instant)
+        if history is not None and value != previous and value in {"connected", "disconnected"}:
+            history.observe("connection", {"state": value}, monotonic=instant,
+                            utc=utc() - max(0, now() - instant))
+
+    async def history_clock():
+        while True:
+            history.tick(monotonic=now(), utc=utc())
+            await sleep(1)
 
     def emit(event, **data):
         nonlocal cleanup_unconfirmed
@@ -331,18 +345,19 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
             return
         if event in {"connection_cleanup", "scan_cleanup"} and data.get("status") == "unconfirmed":
             cleanup_unconfirmed = True
-            state.set_connection("disconnected", now=now())
+            connection("disconnected", now())
         if event == "protocol_stage" and data.get("status") == "owned_account_authenticated":
-            state.set_connection("connected" if data.get("authenticated", True) is True else "disconnected", now=now())
+            connection("connected" if data.get("authenticated", True) is True else "disconnected", now())
         elif event == "connection_lost":
             disconnected_at = data.get("disconnected_at")
-            if type(disconnected_at) in (int, float) and math.isfinite(disconnected_at):
-                state.set_connection("disconnected", now=disconnected_at)
+            if type(disconnected_at) not in (int, float) or not math.isfinite(disconnected_at):
+                disconnected_at = now()
+            connection("disconnected", disconnected_at)
         elif event == "phase" and data.get("status") in {"failed", "cancelled"}:
             # The protocol emits this before native cleanup, which may take time.
-            state.set_connection("disconnected", now=now())
+            connection("disconnected", now())
         elif event == "connection_cleanup":
-            state.set_connection("disconnected", now=now())
+            connection("disconnected", now())
         if event == "board_diagnostic":
             # This producer-only observation has its own strict validators.
             # Never pass its retained encodings into display candidates or HTTP.
@@ -362,14 +377,26 @@ async def collect_board(operation, *, state, now=time.monotonic, record=None):
         candidate = candidate_event(event, data)
         if candidate is not None:
             state.observe(event, candidate, received_at=received_at)
+            if history is not None and state.connection == "connected":
+                history.observe(event, candidate, monotonic=received_at,
+                                utc=utc() - max(0, now() - received_at))
             if record is not None:
                 record(event, **candidate)
 
     state.set_connection("connecting", now=now())
+    timer = asyncio.create_task(history_clock()) if history is not None else None
     try:
         return await operation(emit)
     finally:
-        state.set_connection("disconnected", now=now())
+        connection("disconnected", now())
+        if history is not None:
+            history.close(monotonic=now(), utc=utc())
+        if timer is not None:
+            from ecoflow_ble.type7 import finish_cleanup
+            async def stop_history_clock():
+                timer.cancel()
+                await asyncio.gather(timer, return_exceptions=True)
+            await finish_cleanup(stop_history_clock)
         if cleanup_unconfirmed:
             raise CleanupError("Connection cleanup was not confirmed; check Bluetooth before retrying.") from None
 
@@ -572,7 +599,8 @@ async def with_checkpoints(operation, *, checkpoint, sleep=asyncio.sleep, warnin
 
 def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
          load_primitives=None, output=None, environment=None, choose_identity=None,
-         identity_interactive=None, open_account=None, state_root="captures/board-state"):
+         identity_interactive=None, open_account=None, state_root="captures/board-state",
+         history_root="captures/history"):
     parser = argparse.ArgumentParser(description="Live receive-only P511 board; q, Esc or Ctrl-C stops and disconnects.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="Synthetic offline board; no BLE, identity or Keychain")
@@ -594,6 +622,7 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                         help="Seconds per Live-dot brightness step (default: 2); does not change refresh or REC")
     parser.add_argument("--width", type=int, help="Override terminal width, including narrow offline demos")
     parser.add_argument("--output", help="First automatic recording destination only; r restarts in a new UTC-named file")
+    parser.add_argument("--no-history", action="store_true", help="Disable automatic local seven-day history; manual REC is independent")
     parser.add_argument("--record", action="store_true", help="Start private recording automatically; r toggles recording")
     parser.add_argument("--once", action="store_true", help="With --demo, print one frame even on an interactive TTY")
     args = parser.parse_args(argv)
@@ -725,7 +754,9 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
                 finally:
                     recorder.close()
 
-            with BoardRecorder(state) as recorder:
+            from ecoflow_ble.board_history import BoardHistory
+            with BoardHistory(state, directory=history_root, device_identity=expected.device_id,
+                              enabled=not args.no_history), BoardRecorder(state) as recorder:
                 if terminal is not None:
                     terminal.on_record = recorder.toggle
                 def start_recording():

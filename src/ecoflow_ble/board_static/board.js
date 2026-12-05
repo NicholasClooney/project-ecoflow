@@ -36,6 +36,11 @@
   "Monitored · 累计监测": "Monitored",
   "连接": "Connection",
   "记录": "Recording",
+  "历史 · 七天": "History · 7 days",
+  "历史空白表示未监测": "History gaps mean unmonitored",
+  "已开启": "On",
+  "已关闭": "Off",
+  "写入失败": "Failed",
   "数据年龄": "Sample age",
   "快照更新": "Snapshot updated",
   "每秒刷新 · 只读监测": "Refreshes every second · Read-only monitoring",
@@ -203,6 +208,11 @@
       }
     }
     field("recording", recordingParts.join(" · "));
+    const history = record(snapshot?.history);
+    const historyKnown = !transportError && receivedAt && elapsed <= SILENCE_MS && typeof history.enabled === "boolean";
+    let historyText = historyKnown ? t(history.error ? "写入失败" : history.enabled ? "已开启" : "已关闭") : UNKNOWN;
+    if (historyKnown && isCount(history.bytes)) historyText += ` · ${history.bytes.toLocaleString(language)} B`;
+    field("history", historyText);
     const code = record(snapshot?.battery).state_code;
     // 0 was confirmed with every input/output unplugged; 1/2 match the CMS enum.
     // Never present a retained state as a current idle/charging/discharging state.

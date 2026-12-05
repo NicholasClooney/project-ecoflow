@@ -80,7 +80,7 @@ const context = {
     } else {
       for (const callback of intervals) callback();
     }
-    output.push({ recording: elements.get("recording").textContent,
+    output.push({ history: elements.get("history").textContent, recording: elements.get("recording").textContent,
                   recording_state: elements.get("recording").dataset.recording,
                   freshness: board.dataset.freshness,
                   battery_state: elements.get("battery-state").textContent,

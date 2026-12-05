@@ -72,7 +72,9 @@ def _public_snapshot(value):
     totals = _mapping(source.get("totals")) if live else {}
     ports = _mapping(source.get("ports")) if live else {}
     state = battery.get("state_code")
+    from ecoflow_ble.board_history import public_history
     result = {
+        "history": public_history(source.get("history")),
         "connection": connection,
         **{key: source[key] for key in ("discharge_count", "discharge_total_seconds",
                                       "session_elapsed_seconds", "monitored_total_seconds")

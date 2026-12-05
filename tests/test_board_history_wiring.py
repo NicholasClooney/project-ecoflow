@@ -1,0 +1,209 @@
+"""History is independent of the manual recorder and the single BLE collector."""
+
+import asyncio
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from ecoflow_ble.board import collect_board, demo, main
+from ecoflow_ble.board_history import BoardHistory
+from ecoflow_ble.board_view import BoardState, render_board
+from ecoflow_ble.board_web import _public_snapshot
+from test_board_web_cli import evidence_directory
+
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("Unexpected capability")
+
+
+def history(state, received, *, failure=None):
+    def perform(action):
+        if failure == action:
+            raise OSError("private-marker")
+    def status():
+        perform("status")
+        return {"enabled": True, "error": False, "bytes": 12345,
+                "device": "private-marker", "path": "private-marker"}
+    store = SimpleNamespace(
+        write_window=forbidden, write_event=forbidden,
+        status=status,
+        maintain=lambda: perform("maintain"), close=lambda: perform("close"))
+    def observe(kind, data, **clock):
+        perform("observe")
+        received.append((kind, data, clock))
+    model = SimpleNamespace(observe=observe, tick=lambda **clock: perform("tick"),
+                            close=lambda **clock: perform("flush"))
+    def open_store(*args):
+        perform("open")
+        return store
+    return BoardHistory(state, directory="unused", device_identity="synthetic",
+                        make_store=open_store, make_aggregator=lambda *args: model)
+
+
+class HistoryWiringFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_real_aggregator_counts_only_observed_demo_pairs_across_reconnection(self):
+        instant, windows, events = [10.0], [], []
+        state = BoardState(now=lambda: instant[0])
+        store = SimpleNamespace(write_window=windows.append, write_event=events.append,
+                                status=lambda: {"enabled": True, "error": False, "bytes": 100},
+                                maintain=lambda: None, close=lambda: None)
+        with BoardHistory(state, directory="unused", device_identity="synthetic",
+                          make_store=lambda *args: store):
+            async def session(emit):
+                emit("protocol_stage", status="owned_account_authenticated")
+                demo(state, now=instant[0], emit=emit)
+                instant[0] = 12
+                demo(state, now=instant[0], emit=emit)
+                emit("connection_lost")
+                instant[0] = 20
+                emit("protocol_stage", status="owned_account_authenticated")
+                demo(state, now=instant[0], emit=emit)
+                instant[0] = 22
+                demo(state, now=instant[0], emit=emit)
+            await collect_board(session, state=state, now=lambda: instant[0], utc=lambda: 1000 + instant[0])
+        self.assertFalse(state.history_status["error"])
+        self.assertEqual(sum(row["fields"]["pow_out_sum_w"]["coverage_s"] for row in windows), 4)
+        self.assertAlmostEqual(sum(row["output_wh"] or 0 for row in windows), 24.5 * 4 / 3600)
+        self.assertTrue(all(row["fields"]["C1.usb_pow"]["last"] == -24.5 for row in windows))
+        self.assertEqual([event["value"] for event in events if event["event"] == "connection"],
+                         ["connected", "disconnected", "connected", "disconnected"])
+
+    async def test_synthetic_session_keeps_signed_raw_values_and_authentication_boundaries(self):
+        state, received, recorded = BoardState(now=lambda: 10), [], []
+        with history(state, received):
+            async def session(emit):
+                emit("soc_candidate", authenticated=True, value=99)
+                emit("protocol_stage", status="owned_account_authenticated")
+                demo(state, now=10, emit=emit)
+                emit("soc_candidate", authenticated=True, value=float("nan"))
+                emit("connection_lost")
+                emit("soc_candidate", authenticated=True, value=98)
+                emit("protocol_stage", status="owned_account_authenticated")
+                emit("soc_candidate", authenticated=True, value=78, identity="private-marker")
+            await collect_board(session, state=state, now=lambda: 10, utc=lambda: 1000,
+                                record=lambda event, **data: recorded.append((event, data)))
+        kinds = [row[0] for row in received]
+        self.assertEqual(kinds, ["connection", "soc_candidate", "power_candidate", "battery_candidate",
+                                 "connection", "connection", "soc_candidate", "connection"])
+        power = received[2][1]["readings"]
+        self.assertEqual(next(row["value"] for row in power if row.get("port") == "C1"), -24.5)
+        self.assertNotIn("private-marker", json.dumps(received))
+        self.assertEqual(received[-2][1]["value"], 78)
+        self.assertTrue(recorded)
+        self.assertEqual(state.connection, "disconnected")
+        self.assertFalse(state.history_status["error"])
+
+    async def test_history_failures_remain_visible_while_collector_and_manual_recording_continue(self):
+        for failure in ("open", "status", "observe", "tick", "maintain", "flush", "close"):
+            with self.subTest(failure=failure):
+                state, received, recorded = BoardState(now=lambda: 10), [], []
+                with history(state, received, failure=failure) as local:
+                    async def session(emit):
+                        emit("protocol_stage", status="owned_account_authenticated")
+                        emit("soc_candidate", authenticated=True, value=72)
+                        local.tick(monotonic=10, utc=1000)
+                        emit("soc_candidate", authenticated=True, value=73)
+                        self.assertEqual(state.snapshot(now=10)["battery"]["soc_percent"], 73)
+                    await collect_board(session, state=state, now=lambda: 10, utc=lambda: 1000,
+                                        record=lambda event, **data: recorded.append(data))
+                self.assertEqual([row["value"] for row in recorded], [72, 73])
+                self.assertTrue(state.history_status["error"])
+                visible = render_board(state, now=10, width=100, color=False)
+                self.assertIn("History 7d · failed", visible)
+                self.assertNotIn("private-marker", visible)
+
+    async def test_disabled_history_never_opens_storage_or_aggregator(self):
+        state = BoardState()
+        with BoardHistory(state, directory="unused", device_identity="unused", enabled=False,
+                          make_store=forbidden, make_aggregator=forbidden):
+            async def session(emit):
+                emit("protocol_stage", status="owned_account_authenticated")
+                emit("soc_candidate", authenticated=True, value=72)
+            await collect_board(session, state=state)
+        self.assertEqual(state.history_status, {"enabled": False, "error": False,
+                                               "retention_days": 7, "bytes": None})
+
+    async def test_cancellation_flushes_history_without_replacing_cancelled_error(self):
+        state, received = BoardState(), []
+        with history(state, received, failure="flush"):
+            async def session(emit):
+                emit("protocol_stage", status="owned_account_authenticated")
+                raise asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await collect_board(session, state=state)
+        self.assertEqual(received[-1][1], {"state": "disconnected"})
+        self.assertTrue(state.history_status["error"])
+
+    async def test_idle_collector_runs_maintenance_and_cancels_its_clock_on_exit(self):
+        state, received, timers = BoardState(), [], []
+        ready, finish = asyncio.Event(), asyncio.Event()
+        async def sleep(seconds):
+            self.assertEqual(seconds, 1)
+            ready.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                timers.append("settled")
+        with history(state, received, failure="maintain"):
+            async def session(emit):
+                emit("protocol_stage", status="owned_account_authenticated")
+                await finish.wait()
+            task = asyncio.create_task(collect_board(session, state=state, sleep=sleep))
+            await ready.wait()
+            self.assertTrue(state.history_status["error"])
+            finish.set()
+            await task
+        self.assertEqual(timers, ["settled"])
+
+
+class HistoryCLIFlows(unittest.TestCase):
+    def test_no_history_live_cli_keeps_manual_rec_available_and_creates_no_history_directory(self):
+        with evidence_directory(), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history"
+            async def session(args, expected, codecs, log, **options):
+                log.emit("protocol_stage", status="owned_account_authenticated")
+                log.emit("soc_candidate", authenticated=True, value=72)
+            main(["--temporary-id", "--no-web", "--no-history", "--output", "captures/manual.jsonl"],
+                 prompt=lambda: "123", make_keychain=forbidden, load_primitives=lambda _: object(),
+                 run_session=session, output=io.StringIO(), history_root=root,
+                 state_root=Path(directory) / "stats")
+            self.assertFalse(root.exists())
+            row, = [json.loads(line) for line in Path("captures/manual.jsonl").read_text().splitlines()]
+            self.assertEqual(row["value"], 72)
+
+    def test_demo_never_creates_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history"
+            main(["--demo", "--once"], history_root=root, make_keychain=forbidden,
+                 run_session=forbidden, output=io.StringIO())
+            self.assertFalse(root.exists())
+
+
+class HistoryStatusFlows(unittest.TestCase):
+    def test_http_exposes_only_bounded_status_not_private_store_details(self):
+        state = BoardState()
+        state.history_status = {"enabled": True, "error": True, "bytes": 12345,
+                                "retention_days": 7, "path": "private-marker", "device": "private-marker"}
+        public = _public_snapshot(state.snapshot(now=state._now()))
+        self.assertEqual(public["history"], {"enabled": True, "error": True,
+                                            "bytes": 12345, "retention_days": 7})
+        self.assertNotIn("private-marker", json.dumps(public))
+        for value in (-1, True, float("inf"), 2**53):
+            state.history_status["bytes"] = value
+            self.assertIsNone(_public_snapshot(state.snapshot(now=state._now()))["history"]["bytes"])
+
+    def test_browser_history_survives_ble_staleness_but_not_lost_http_and_switches_language(self):
+        fixture = Path(__file__).parent / "fixtures" / "board_browser.cjs"
+        assets = Path(__file__).parents[1] / "src" / "ecoflow_ble" / "board_static"
+        snapshot = {"freshness": "offline", "history": {"enabled": True, "error": True, "bytes": 12345}}
+        actions = [{"snapshot": snapshot}, {"language": "en"}, {"advance_ms": 3000}]
+        result = subprocess.run(["node", str(fixture), str(assets)], input=json.dumps(actions),
+                                capture_output=True, text=True, check=True)
+        frames = json.loads(result.stdout)
+        self.assertIn("写入失败", frames[0]["history"])
+        self.assertEqual(frames[1]["history"], "Failed · 12,345 B")
+        self.assertEqual(frames[2]["history"], "—")

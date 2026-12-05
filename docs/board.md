@@ -71,6 +71,43 @@ a URL. The reservation closes on setup failure/cancellation, and a failed bind
 or cancelled setup does not consume a recording file name. Help, `--check` and `--demo` never access
 Keychain or launch the browser/account flow.
 
+## Automatic local history
+
+Live mode saves rolling **seven-day** history in the Git-ignored private
+`captures/history/` directory. Run `uv run ecoflow-board` as usual, or use
+`uv run ecoflow-board --no-history` to disable it for this run. Manual `r` REC
+and `--record` remain independent. Offline help, checks and demos do not open
+history or access BLE/Keychain.
+
+History uses the same authenticated BLE stream as the board. It stores
+10-second summaries of validated raw candidate fields (last/mean/min/max and
+valid coverage), input/output Wh, and connection, state and zero-input events.
+It does not store account IDs, raw device identities, keys or diagnostic bytes.
+Field names and signs remain candidate interpretations. Coverage and energy
+require two valid samples of the same field at most five seconds apart in the
+same continuous connection. Missing values are not zero; a stopped board is
+**unmonitored**, and SOC before/after a gap does not prove what happened inside it.
+Exit flushes the partial window. No background collector runs after exit.
+
+TUI and Web show history enabled/disabled/failed separately from REC, a seven-day
+retention label, and actual database + WAL + SHM bytes (including SQLite indexes
+and reusable space). Seven days is the retention limit, not a claim of seven days
+of observed data. A history failure remains visible while live monitoring and
+manual REC continue; restart to retry. Old rows are pruned at startup and during
+monitoring, including idle periods. Logical deletion may leave reusable database
+pages, so size is not a per-row payload estimate or a fixed capacity promise.
+
+Query locally, using local ISO date/time bounds (replace these example dates):
+
+```sh
+uv run ecoflow-history --directory captures/history --since 2026-12-01T00:00:00 --until 2026-12-02T00:00:00
+uv run ecoflow-history --directory captures/history --since 2026-12-01T00:00:00 --until 2026-12-02T00:00:00 --csv captures/history-day.csv
+```
+
+Use `--device ANON_ID` to select a local anonymous device when needed. CSV stays
+local and private; there is no HTTP history query or download endpoint. The live
+page exposes only the small history status, never database paths or identifiers.
+
 ## Private JSONL recordings
 
 Recording starts off unless `--record` or `--output captures/NEW.jsonl` is

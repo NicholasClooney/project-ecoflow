@@ -57,6 +57,8 @@ class BoardState:
         self._monitored_seconds = 0.0
         self._connected_at = None
         self.connection = "disconnected"
+        self.history = None
+        self.history_status = {"enabled": False, "error": False, "retention_days": 7, "bytes": None}
         self.recording = False
         self.recording_error = False
         self.recording_started_at = None
@@ -215,6 +217,7 @@ class BoardState:
         recording_visible = self.recording if recording is None else bool(recording)
         elapsed = self.elapsed(now) if recording_visible else None
         totals = self.totals(now=now)
+        from ecoflow_ble.board_history import public_history
         return {
             "connection": self.connection,
             "session_elapsed_seconds": max(0, int(now - self._session_started_at)),
@@ -224,6 +227,7 @@ class BoardState:
             "freshness": freshness,
             "sample_age_seconds": (None if self.last_sample_at is None
                                    else float(max(0, now - self.last_sample_at))),
+            "history": public_history(self.history_status),
             "recording": recording_visible,
             "recording_elapsed_seconds": elapsed,
             "recording_bytes": self.recording_bytes if elapsed is not None else None,
@@ -451,6 +455,11 @@ def render_board(state: BoardState, *, now: float, width: int, color: bool,
         indicator,
         recorder,
     ]))
+    history = snapshot["history"]
+    history_text = "History 7d · " + ("failed" if history["error"] else "on" if history["enabled"] else "off")
+    if history.get("bytes") is not None:
+        history_text += " · " + _recording_size(history["bytes"])
+    rows.append([(history_text + (" · gaps unmonitored" if not state.debug_visible else ""), "dim")])
     if status_line:
         rows.append([(status_line, "dim")])
     rows.append([("r record · d " + ("board" if state.debug_visible else "debug"), "dim")])
