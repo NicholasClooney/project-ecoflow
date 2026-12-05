@@ -79,7 +79,7 @@ settings. There is no automatic reconnect; monitoring stops when the process exi
 
 **Known issue in v1.0.0:** partial telemetry packets can interrupt discharge
 counting and timing while the displayed state still says Discharging. These
-statistics may undercount in that release; the current source fixes this issue.
+statistics may undercount in that release; **v1.1.0 fixes this issue**.
 
 ## Recording
 
@@ -92,7 +92,7 @@ A recording made with the earlier format used **about 2.1 MB per 10 minutes**
 (12.8 MB/hour). The current diagnostic format can be larger; use REC's size
 indicator for your actual rate.
 
-The current source also saves automatic rolling **seven-day history** by default
+**v1.1.0** also saves automatic rolling **seven-day history** by default
 in private, Git-ignored `captures/history/`; `--no-history` disables it for this
 run, independently of manual REC. This feature is not included in v1.0.0.
 A synthetic seven-day run used **97,394,008 bytes** of SQLite DB + WAL + SHM

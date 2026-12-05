@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ecoflow-ble-probe"
-version = "1.0.0"
+version = "1.1.0"
 description = "Evidence-first, read-only BLE inspection for EcoFlow RAPID Pro"
 requires-python = ">=3.11"
 dependencies = ["bleak==3.1.0", "ecdsa~=0.19", "pycryptodome~=3.23"]
