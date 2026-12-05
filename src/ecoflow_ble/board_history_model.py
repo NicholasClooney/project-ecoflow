@@ -168,7 +168,7 @@ class HistoryAggregator:
             continuous = previous is not None and 0 <= at - previous.at <= MAX_SAMPLE_GAP_SECONDS
             if continuous and at > previous.at:
                 self._integrate(field, previous.value, previous.at, at)
-            self._metric(at, field, value).include(value)
+            self._metric(self._index(at), field, value).include(value)
             self._edge(field, value, previous if continuous else None, utc)
             self._samples[field] = _Sample(value, at)
 
@@ -187,21 +187,35 @@ class HistoryAggregator:
                                    "field": field, "previous": previous.value,
                                    "value": value, "initial": False})
 
-    def _index(self, at):
-        return math.floor((at - self._origin) / WINDOW_SECONDS)
+    def _boundary(self, index):
+        return self._origin + index * WINDOW_SECONDS
 
-    def _metric(self, at, field, value):
-        window = self._windows.setdefault(self._index(at), {})
+    def _index(self, at):
+        index = math.floor((at - self._origin) / WINDOW_SECONDS)
+        # Subtracting a fractional origin may round an exact boundary into
+        # the preceding window. Compare against the same absolute boundaries
+        # used for integration; do not round away a real pre-boundary sample.
+        if at >= self._boundary(index + 1):
+            index += 1
+        elif at < self._boundary(index):
+            index -= 1
+        return index
+
+    def _metric(self, index, field, value):
+        window = self._windows.setdefault(index, {})
         if field not in window:
             window[field] = _Metric(value, value, value)
         return window[field]
 
     def _integrate(self, field, value, start, end):
-        while start < end:
-            boundary = self._origin + (self._index(start) + 1) * WINDOW_SECONDS
-            stop = min(end, boundary)
-            self._metric(start, field, value).include(value, stop - start)
-            start = stop
+        # Advance integer window indices, never a rounded timestamp. A fresh
+        # pair spans at most two ten-second windows, and zero-length pieces
+        # (including the end exactly on a boundary) contribute nothing.
+        for index in range(self._index(start), self._index(end) + 1):
+            left = max(start, self._boundary(index))
+            right = min(end, self._boundary(index + 1))
+            if right > left:
+                self._metric(index, field, value).include(value, right - left)
 
     def _expire(self, at):
         self._samples = {field: sample for field, sample in self._samples.items()
@@ -209,8 +223,8 @@ class HistoryAggregator:
 
     def _flush(self, at, *, closing=False):
         for index in sorted(self._windows):
-            start = self._origin + index * WINDOW_SECONDS
-            if not closing and at < start + WINDOW_SECONDS + MAX_SAMPLE_GAP_SECONDS:
+            start = self._boundary(index)
+            if not closing and at < self._boundary(index + 1) + MAX_SAMPLE_GAP_SECONDS:
                 continue
             duration = min(WINDOW_SECONDS, max(0.0, at - start))
             metrics = self._windows[index]

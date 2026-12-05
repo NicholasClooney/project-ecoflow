@@ -1,5 +1,6 @@
 """Offline history flows: raw measurements, explicit clocks and in-memory sinks."""
 
+import math
 import unittest
 
 from ecoflow_ble.board_history_model import HistoryAggregator
@@ -200,6 +201,55 @@ class HistoryModelTests(unittest.TestCase):
         self.assertEqual([w["utc"] for w in self.windows], [1100, 1110])
         self.assertEqual([w["duration_s"] for w in self.windows], [10, 3])
         self.assertAlmostEqual(sum(w["input_wh"] for w in self.windows), .04)
+
+    def test_fractional_and_high_uptime_windows_split_without_rounding_loops(self):
+        for origin in (131069.3, 2 ** 20 - 2.7, 10 ** 9 + .3, 10 ** 12 + .3):
+            with self.subTest(origin=origin):
+                windows, events = [], []
+                history = HistoryAggregator(windows.append, events.append)
+                history.observe("connection", {"state": "connected"}, monotonic=origin, utc=1000)
+                for offset in (9, 11):
+                    history.observe("power_candidate", {"authenticated": True, "readings": [
+                        {"field": "pow_in_sum_w", "value": 36}]},
+                        monotonic=origin + offset, utc=1000 + offset)
+                history.close(monotonic=origin + 12, utc=1012)
+                self.assertEqual([row["utc"] for row in windows], [1000, 1010])
+                self.assertEqual([row["duration_s"] for row in windows], [10, 2])
+                self.assertEqual([row["fields"]["pow_in_sum_w"]["coverage_s"] for row in windows], [1, 1])
+                self.assertEqual([row["input_wh"] for row in windows], [.01, .01])
+
+    def test_exact_boundary_and_adjacent_floats_belong_to_their_correct_windows(self):
+        for origin in (131069.3, 10 ** 9 + .3, 10 ** 12 + .3):
+            with self.subTest(origin=origin):
+                windows = []
+                history = HistoryAggregator(windows.append, lambda row: None)
+                history.observe("connection", {"state": "connected"}, monotonic=origin, utc=1000)
+                boundary = origin + 10
+                before, after = math.nextafter(boundary, -math.inf), math.nextafter(boundary, math.inf)
+                for instant, value in ((before, 36), (boundary, 72), (after, 108)):
+                    history.observe("power_candidate", {"authenticated": True, "readings": [
+                        {"field": "pow_in_sum_w", "value": value}]}, monotonic=instant, utc=1010)
+                history.close(monotonic=origin + 12, utc=1012)
+                self.assertEqual(len(windows), 2)
+                first, second = [row["fields"]["pow_in_sum_w"] for row in windows]
+                self.assertEqual((first["min"], first["max"], first["last"]), (36, 36, 36))
+                self.assertEqual((second["min"], second["max"], second["last"]), (72, 108, 108))
+                self.assertEqual(first["coverage_s"], boundary - before)
+                self.assertEqual(second["coverage_s"], after - boundary)
+                self.assertEqual(windows[0]["input_wh"], 36 * (boundary - before) / 3600)
+                self.assertEqual(windows[1]["input_wh"], 72 * (after - boundary) / 3600)
+
+    def test_late_connection_and_state_cannot_override_newer_observations(self):
+        self.sample(101, field="cms_chg_dsg_state", value=1, kind="battery_candidate")
+        self.sample(103, field="cms_chg_dsg_state", value=2, kind="battery_candidate")
+        self.connection("disconnected", 102)
+        self.sample(102, field="cms_chg_dsg_state", value=1, kind="battery_candidate")
+        self.sample(104, field="cms_chg_dsg_state", value=1, kind="battery_candidate")
+        self.close(105)
+        self.assertEqual([row["value"] for row in self.events], ["connected", 1, 2, 1])
+        self.assertEqual(self.events[-1]["previous"], 2)
+        self.assertFalse(self.events[-1]["initial"])
+        self.assertEqual(self.windows[0]["fields"]["cms_chg_dsg_state"]["coverage_s"], 3)
 
     def test_empty_close_and_repeated_close_are_safe(self):
         windows, events = [], []
