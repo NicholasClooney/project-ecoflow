@@ -214,7 +214,9 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
                     raise ValueError("Conflicting authentication replies")
                 # Metadata was already recorded for the whole batch. Only frames
                 # AFTER this reply may become candidates once auth is validated.
-                return found[0][1], [(raw, at) for raw, _, at in batch[found[0][0] + 1:]]
+                reply_index = found[0][0]
+                return (found[0][1], [(raw, at) for raw, _, at in batch[reply_index + 1:]],
+                        batch[reply_index][2])
 
     async with phase("public_key", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
         await send("public_key")
@@ -238,7 +240,7 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
 
     async with phase("auth_status", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
         await send("auth_status")
-        status, _ = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
+        status, _, _ = await command_reply(0x89, ReplyFrames(codecs.crc16, frame_type=0x10))
         emit("protocol_stage", status="auth_status_observed", authenticated=False,
              bytes=len(status), contents_interpreted=False, reviewed_layout=(status == b"\x01\x00"))
         # This is the only status layout exercised by the pinned upstream auth
@@ -256,11 +258,15 @@ async def encrypted_session(*, codecs, serial, write, receive, emit, user_id=Non
     frames = ReplyFrames(codecs.crc16, frame_type=0x10)
     async with phase("owned_account_auth", seconds=phase_seconds, emit=emit, timeout=phase_timeout):
         await send("owned_account_auth")
-        auth_reply, following = await command_reply(0x86, frames)
+        auth_reply, following, authenticated_at = await command_reply(0x86, frames)
         if auth_reply != b"\x00":
             raise PermissionError("Device rejected or did not recognize the owned identity")
         authenticated = True
-        emit("protocol_stage", status="owned_account_authenticated", authenticated=True)
+        # Only a validated successful reply supplies this local receipt marker.
+        # Telemetry replay from the same notification must not precede the
+        # connection edge merely because decrypting/dispatching took time.
+        timing = {"frame_received_at": authenticated_at} if telemetry_diagnostics else {}
+        emit("protocol_stage", status="owned_account_authenticated", authenticated=True, **timing)
 
     for raw, received_at in following:
         record_candidates(raw, received_at)

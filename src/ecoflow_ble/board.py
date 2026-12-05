@@ -377,7 +377,8 @@ async def collect_board(operation, *, state, now=time.monotonic, utc=time.time,
             cleanup_unconfirmed = True
             connection("disconnected", now())
         if event == "protocol_stage" and data.get("status") == "owned_account_authenticated":
-            connection("connected" if data.get("authenticated", True) is True else "disconnected", now())
+            authenticated = data.get("authenticated", True) is True
+            connection("connected" if authenticated else "disconnected", received_at if authenticated else now())
         elif event == "connection_lost":
             disconnected_at = data.get("disconnected_at")
             if type(disconnected_at) not in (int, float) or not math.isfinite(disconnected_at):

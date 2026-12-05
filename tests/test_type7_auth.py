@@ -203,6 +203,9 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
                 emit=f.emit, generate=f.generate, user_id=f.user_id if authenticate else None,
                 listen_seconds=0, telemetry_diagnostics=diagnostics)
             rows = [row for row in f.records if row['event'] == 'board_diagnostic']
+            if authenticate:
+                success = next(row for row in f.records if row.get('status') == 'owned_account_authenticated')
+                self.assertEqual('frame_received_at' in success, diagnostics)
             if not authenticate or not diagnostics:
                 self.assertEqual(rows, [])
                 continue

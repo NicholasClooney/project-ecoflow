@@ -51,6 +51,32 @@ def history(state, received, *, failure=None):
 
 
 class HistoryWiringFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_auth_reply_and_first_telemetry_share_the_original_receipt_time(self):
+        instant, windows, events, recorded = [100.01], [], [], []
+        state = BoardState(now=lambda: instant[0])
+        store = SimpleNamespace(write_window=windows.append, write_event=events.append,
+            status=lambda: {"enabled": True, "error": False, "bytes": 100},
+            maintain=lambda: None, close=lambda: None)
+        with BoardHistory(state, directory="unused", device_identity="synthetic",
+                          make_store=lambda *args: store):
+            async def session(emit):
+                emit("protocol_stage", status="owned_account_authenticated", authenticated=True,
+                     frame_received_at=100)
+                emit("battery_candidate", authenticated=True, frame_received_at=100,
+                     readings=[{"field": "cms_chg_dsg_state", "value": 2}])
+                instant[0] = 101
+                emit("battery_candidate", authenticated=True, frame_received_at=101,
+                     readings=[{"field": "cms_chg_dsg_state", "value": 1}])
+            await collect_board(session, state=state, now=lambda: instant[0], utc=lambda: 1000 + instant[0],
+                                record=lambda kind, **data: recorded.append(data))
+        changes = [row for row in events if row["event"] == "state_change"]
+        self.assertEqual([row["value"] for row in changes], [2, 1])
+        self.assertEqual(changes[-1]["previous"], 2)
+        self.assertEqual(windows[0]["fields"]["cms_chg_dsg_state"]["coverage_s"], 1)
+        self.assertEqual(state.discharge_count, 1)
+        self.assertEqual([row["readings"][0]["value"] for row in recorded], [2, 1])
+        self.assertNotIn("frame_received_at", json.dumps(recorded))
+
     async def test_idle_snapshots_are_queryable_and_expired_windows_never_reappear(self):
         instant = [0.0]
         state = BoardState(now=lambda: instant[0])
