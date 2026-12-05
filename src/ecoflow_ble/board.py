@@ -845,8 +845,19 @@ def main(argv=None, *, make_keychain=None, prompt=None, run_session=None,
         print(f"Board stopped ({type(exc).__name__}); cleanup attempted, no automatic retry.", file=sys.stderr)
         raise SystemExit(1)
     finally:
-        if terminal is not None:
-            terminal.restore()
+        try:
+            if terminal is not None:
+                terminal.restore()
+        finally:
+            # The live status disappears on exit, including when the final
+            # history flush fails. Report once after cleanup, without replacing
+            # the original exit status or exposing storage exception details.
+            if state.history_status.get("error"):
+                try:
+                    print("Automatic history was not fully saved. Check local storage before restarting.",
+                          file=sys.stderr)
+                except (OSError, ValueError):
+                    pass
 
 
 if __name__ == "__main__":
