@@ -4,10 +4,12 @@ from contextlib import redirect_stdout, redirect_stderr
 import csv
 from datetime import datetime
 import io
+import os
 from pathlib import Path
 import sqlite3
 import stat
 import tempfile
+import time
 import unittest
 
 from ecoflow_ble.board_history_query import local_timestamp, main, query_history
@@ -62,8 +64,26 @@ class HistoryQueryFlows(unittest.TestCase):
         self.assertEqual(sum(row["pow_in_sum_w.coverage_s"] for row in windows), 12)
         self.assertEqual(windows[-1]["C1.usb_pow.last"], -20)
         self.assertTrue(windows[-1]["partial"])
-        self.assertEqual(next(row for row in rows if row["kind"] == "unmonitored")["utc"], 1014)
+        self.assertEqual(next(row for row in rows if row["kind"] == "unmonitored")["utc"], 1013)
         self.assertTrue(any(row.get("value") == "disconnected" for row in rows))
+
+    def test_gap_only_ranges_keep_nearest_soc_even_across_soc_less_windows(self):
+        with HistoryStore(self.root, "device", now=lambda: 1000) as store:
+            store.write_window(window(1000, 70))
+            store.write_window(window(2000, 65))
+            for since, until in ((1010, 2000), (1100, 1900)):
+                with self.subTest(since=since, until=until):
+                    rows = list(query_history(self.root, since, until))
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual((rows[0]["soc_before"], rows[0]["soc_after"]), (70, 65))
+                    self.assertNotIn("input_wh", rows[0])
+                    self.assertNotIn("output_wh", rows[0])
+            for utc in (1020, 1980):
+                row = window(utc, 0)
+                row["fields"] = {}
+                store.write_window(row)
+            row = next(query_history(self.root, 1100, 1900))
+            self.assertEqual((row["soc_before"], row["soc_after"]), (70, 65))
 
     def test_missing_history_is_unmonitored_without_creating_storage(self):
         rows = list(query_history(self.root, 1000, 2000))
@@ -93,6 +113,26 @@ class HistoryQueryFlows(unittest.TestCase):
         self.assertEqual(local_timestamp(text), datetime.fromisoformat(text).timestamp())
         self.assertEqual(local_timestamp("1970-01-01T01:00:00+01:00"), 0)
         self.assertEqual(local_timestamp("1970-01-01T00:00:00Z"), 0)
+
+    def test_local_output_keeps_winter_summer_and_non_hour_offsets(self):
+        previous = os.environ.get("TZ")
+        def displayed(text):
+            utc = local_timestamp(text)
+            return next(query_history(self.root, utc, utc + 1))["local_time"]
+        try:
+            os.environ["TZ"] = "Europe/London"
+            time.tzset()
+            self.assertEqual(displayed("2026-01-15T12:00:00Z"), "2026-01-15T12:00:00+00:00")
+            self.assertEqual(displayed("2026-07-15T12:00:00Z"), "2026-07-15T13:00:00+01:00")
+            os.environ["TZ"] = "Asia/Kathmandu"
+            time.tzset()
+            self.assertEqual(displayed("2026-07-15T12:00:00Z"), "2026-07-15T17:45:00+05:45")
+        finally:
+            if previous is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
 
     def test_selecting_anonymous_device_and_intersecting_window_keeps_whole_values(self):
         with HistoryStore(self.root, "one", now=lambda: 1000) as one:

@@ -32,7 +32,16 @@ def local_timestamp(text):
 
 
 def _local(utc):
-    return datetime.fromtimestamp(utc).astimezone().isoformat(timespec="seconds")
+    # libc resolves DST for the actual instant. Avoid constructing a local
+    # timezone per row: on macOS that repeatedly consults system preferences.
+    local = time.localtime(utc)
+    seconds = local.tm_gmtoff
+    hours, remainder = divmod(abs(seconds), 3600)
+    minutes, seconds_part = divmod(remainder, 60)
+    offset = f"{'+' if seconds >= 0 else '-'}{hours:02}:{minutes:02}"
+    if seconds_part:
+        offset += f":{seconds_part:02}"
+    return time.strftime("%Y-%m-%dT%H:%M:%S", local) + offset
 
 
 def _base(kind, device, utc, end=None):
@@ -59,19 +68,43 @@ def _rows(connection, table, device, since, until):
         last_utc, last_id = page[-1]["utc"], page[-1]["id"]
 
 
+def _nearest_soc(connection, device, boundary, *, before):
+    """Find observed context outside the requested slice, skipping SOC-less rows."""
+    order = "DESC" if before else "ASC"
+    comparison = "<" if before else ">"
+    condition = "utc + duration_s <= ?" if before else "utc >= ?"
+    cursor_utc, cursor_id = (float("inf"), 0) if before else (-1.0, 0)
+    while True:
+        page = connection.execute(
+            f"SELECT id,utc,fields FROM windows WHERE device=? AND {condition} "
+            f"AND (utc {comparison} ? OR (utc = ? AND id {comparison} ?)) "
+            f"ORDER BY utc {order},id {order} LIMIT 256",
+            (device, boundary, cursor_utc, cursor_utc, cursor_id)).fetchall()
+        if not page:
+            return None
+        for row in page:
+            soc = decode_fields(row["fields"]).get("cms_batt_soc", {}).get("last")
+            if soc is not None:
+                return soc
+        cursor_utc, cursor_id = page[-1]["utc"], page[-1]["id"]
+
+
+def _gap(connection, device, start, end):
+    row = _base("unmonitored", device, start, end)
+    row.update(soc_before=_nearest_soc(connection, device, start, before=True),
+               soc_after=_nearest_soc(connection, device, end, before=False))
+    return row
+
+
 def _window_rows(connection, device, since, until):
     cursor = since
-    before_soc = None
     for stored in _rows(connection, "windows", device, since, until):
         fields = decode_fields(stored["fields"])
         window = {key: stored[key] for key in ("utc", "duration_s", "input_wh", "output_wh")}
         window.update(fields=fields, partial=bool(stored["partial"]))
         encode_window(window)
-        soc = fields.get("cms_batt_soc", {}).get("last")
         if stored["utc"] > cursor:
-            gap = _base("unmonitored", device, cursor, min(stored["utc"], until))
-            gap.update(soc_before=before_soc, soc_after=soc)
-            yield gap
+            yield _gap(connection, device, cursor, min(stored["utc"], until))
         end = stored["utc"] + stored["duration_s"]
         row = _base("window", device, stored["utc"], end)
         row.update(partial=bool(stored["partial"]), input_wh=stored["input_wh"], output_wh=stored["output_wh"])
@@ -79,12 +112,8 @@ def _window_rows(connection, device, since, until):
                     for metric, value in summary.items()})
         yield row
         cursor = max(cursor, end)
-        if soc is not None:
-            before_soc = soc
     if cursor < until:
-        gap = _base("unmonitored", device, cursor, until)
-        gap.update(soc_before=before_soc, soc_after=None)
-        yield gap
+        yield _gap(connection, device, cursor, until)
 
 
 def _event_rows(connection, device, since, until):
@@ -123,7 +152,7 @@ def query_history(directory, since, until, *, device=None):
             return
         connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)
         connection.row_factory = sqlite3.Row
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+        if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2):
             raise HistoryStoreError("Unsupported history schema")
         devices = [device] if device is not None else [r[0] for r in connection.execute(
             "SELECT device FROM windows UNION SELECT device FROM events ORDER BY device").fetchall()]

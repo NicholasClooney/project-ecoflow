@@ -1,6 +1,7 @@
 """History storage flows use synthetic identities, clocks and private temp roots."""
 
 import os
+import multiprocessing
 from pathlib import Path
 import sqlite3
 import stat
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 
 from ecoflow_ble.board_history_store import (
-    DATABASE, RETENTION_SECONDS, WAL_LIMIT, HistoryStore, HistoryStoreBusy, HistoryStoreError,
+    DATABASE, FIELDS, RETENTION_SECONDS, WAL_LIMIT, HistoryStore, HistoryStoreBusy, HistoryStoreError,
 )
 from ecoflow_ble.board_history_query import query_history
 
@@ -23,6 +24,31 @@ def window(utc=1000, soc=70):
 
 def event(utc=1000):
     return dict(utc=utc, event="connection", field="connection", previous=None, value="connected", initial=True)
+
+
+def concurrent_writer(root, identity, barrier, results):
+    try:
+        with HistoryStore(root, identity, now=lambda: 1000) as store:
+            barrier.wait(timeout=10)
+            for index in range(500):
+                store.write_event(event(1000 + index))
+                if index % 5 == 0:
+                    store.write_window(window(1000 + index))
+            results.put((identity, store.status()["event_count"], store.status()["window_count"]))
+    except Exception as error:
+        results.put((identity, type(error).__name__, str(error)))
+        raise
+
+
+def concurrent_reader(root, barrier, results):
+    try:
+        barrier.wait(timeout=10)
+        for _ in range(50):
+            list(query_history(root, 1000, 2000))
+        results.put(("reader", "ok"))
+    except Exception as error:
+        results.put(("reader", type(error).__name__, str(error)))
+        raise
 
 
 class HistoryStorageFlows(unittest.TestCase):
@@ -47,9 +73,10 @@ class HistoryStorageFlows(unittest.TestCase):
                                                   if path.name.startswith(DATABASE)))
             for path in self.root.iterdir():
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-                self.assertNotIn(b"synthetic-device", path.read_bytes())
                 self.assertNotIn("synthetic-device", path.name)
             self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o700)
+        for path in self.root.iterdir():
+            self.assertNotIn(b"synthetic-device", path.read_bytes())
         with self.open() as reopened:
             self.assertEqual(reopened.device_id, identity)
             self.assertEqual(reopened.status()["window_count"], 1)
@@ -115,6 +142,151 @@ else:
                 store.write_window(window(self.clock[0] + index * 10))
             self.assertEqual(store.status()["window_count"], 400)
             self.assertLess(store.status()["bytes"], first_size + 128 * 1024)
+
+    def test_two_processes_each_write_500_events_while_reader_queries(self):
+        with self.open():
+            pass
+        context = multiprocessing.get_context("spawn")
+        barrier, results = context.Barrier(3), context.Queue()
+        processes = [context.Process(target=concurrent_writer, args=(str(self.root), name, barrier, results))
+                     for name in ("writer-one", "writer-two")]
+        processes.append(context.Process(target=concurrent_reader, args=(str(self.root), barrier, results)))
+        try:
+            for process in processes:
+                process.start()
+            reports = [results.get(timeout=20) for _ in processes]
+            for process in processes:
+                process.join(timeout=10)
+                self.assertEqual(process.exitcode, 0)
+            self.assertCountEqual(reports, [("writer-one", 500, 100), ("writer-two", 500, 100), ("reader", "ok")])
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=5)
+            results.close()
+        connection = sqlite3.connect(self.root / DATABASE)
+        try:
+            self.assertEqual(connection.execute("SELECT count(*) FROM events").fetchone()[0], 1000)
+            self.assertEqual(connection.execute("SELECT count(*) FROM windows").fetchone()[0], 200)
+            self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        finally:
+            connection.close()
+
+    def test_pinned_reader_defers_batched_expiry_then_idle_ticks_resume(self):
+        for startup in (False, True):
+            with self.subTest(startup=startup):
+                self.root = Path(self.temporary.name) / str(startup)
+                self.clock[0] = 1000
+                store = self.open()
+                full = window()
+                full["fields"] = {field: dict(last=42.123456, mean=42.123456, min=40.123456,
+                                             max=45.123456, coverage_s=10) for field in FIELDS}
+                for index in range(6500):
+                    store.write_window(dict(full, utc=1000 + index * 10, window_id=index))
+                connection = sqlite3.connect(self.root / DATABASE)
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                connection.close()
+                if startup:
+                    store.close()
+                reader = sqlite3.connect((self.root / DATABASE).as_uri() + "?mode=ro", uri=True)
+                reader.execute("BEGIN")
+                reader.execute("SELECT count(*) FROM windows").fetchone()
+                self.clock[0] = 1000 + 6500 * 10 + RETENTION_SECONDS + 1
+                if startup:
+                    store = self.open()
+                sizes = []
+                try:
+                    for _ in range(60):
+                        store.maintain()
+                        sizes.append((self.root / (DATABASE + "-wal")).stat().st_size)
+                        self.assertLessEqual(sizes[-1], WAL_LIMIT)
+                    self.assertTrue(store.status()["maintenance_pending"])
+                    self.assertTrue(store.status()["enabled"])
+                    self.assertIsNone(store.status()["error"])
+                    self.assertGreater(store.status()["window_count"], 0)
+                    reader.close()
+                    for _ in range(60):
+                        store.maintain()
+                        if not store.status()["maintenance_pending"]:
+                            break
+                    self.assertFalse(store.status()["maintenance_pending"])
+                    self.assertEqual(store.status()["window_count"], 0)
+                    self.assertTrue(store.status()["enabled"])
+                finally:
+                    reader.close()
+                    store.close()
+
+    def test_delayed_expired_rows_are_not_reinserted_after_cleanup_or_restart(self):
+        with self.open() as store:
+            store.write_window(window())
+            store.write_event(event())
+            self.clock[0] += RETENTION_SECONDS + 11
+            store.maintain()
+            store.write_window(window())
+            store.write_event(event())
+            self.assertEqual(store.status()["window_count"], 0)
+            self.assertEqual(store.status()["event_count"], 0)
+        with self.open() as restarted:
+            restarted.write_window(window())
+            restarted.write_event(event())
+            self.assertEqual(restarted.status()["window_count"], 0)
+            self.assertEqual(restarted.status()["event_count"], 0)
+        self.assertTrue(all(row["kind"] == "unmonitored" for row in query_history(self.root, 1000, 2000)))
+
+    def test_snapshot_revisions_update_one_window_and_sessions_never_collide(self):
+        with self.open() as store:
+            first = dict(window(), window_id=0)
+            store.write_window(first)
+            wal = self.root / (DATABASE + "-wal")
+            size = wal.stat().st_size
+            for _ in range(20):
+                store.write_window(first)
+            self.assertEqual(store.status()["window_count"], 1)
+            self.assertEqual(wal.stat().st_size, size)
+            updated = dict(window(soc=68), window_id=0, input_wh=0.2)
+            store.write_window(updated)
+            rows = [row for row in query_history(self.root, 1000, 1010) if row["kind"] == "window"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["cms_batt_soc.last"], rows[0]["input_wh"]), (68, 0.2))
+            store.write_window(dict(window(soc=65), window_id=1))
+            self.assertEqual(store.status()["window_count"], 2)
+        with self.open() as restarted:
+            restarted.write_window(dict(window(soc=60), window_id=0))
+            restarted.write_window(window(soc=59))
+            restarted.write_window(window(soc=58))
+            self.assertEqual(restarted.status()["window_count"], 5)
+
+    def test_v1_database_migrates_without_changing_old_append_rows(self):
+        with self.open() as store:
+            store.write_window(window())
+        connection = sqlite3.connect(self.root / DATABASE)
+        connection.executescript("""
+            DROP INDEX windows_logical;
+            ALTER TABLE windows RENAME TO legacy_windows;
+            CREATE TABLE windows (
+                id INTEGER PRIMARY KEY, device TEXT NOT NULL, session TEXT NOT NULL,
+                utc REAL NOT NULL, duration_s REAL NOT NULL, partial INTEGER NOT NULL,
+                fields TEXT NOT NULL, input_wh REAL, output_wh REAL);
+            INSERT INTO windows SELECT id,device,session,utc,duration_s,partial,fields,input_wh,output_wh FROM legacy_windows;
+            DROP TABLE legacy_windows;
+            CREATE INDEX windows_time ON windows(utc);
+            CREATE INDEX windows_device_time ON windows(device,utc);
+            PRAGMA user_version=1;
+        """)
+        connection.close()
+        with self.open() as migrated:
+            migrated.write_window(dict(window(soc=65), window_id=0))
+            migrated.write_window(dict(window(soc=64), window_id=0))
+            self.assertEqual(migrated.status()["window_count"], 2)
+            rows = [row for row in query_history(self.root, 1000, 1010) if row["kind"] == "window"]
+            self.assertEqual([row["cms_batt_soc.last"] for row in rows], [70, 64])
+        connection = sqlite3.connect(self.root / DATABASE)
+        try:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        finally:
+            connection.close()
 
     def test_unknown_fields_identity_text_nonfinite_and_bad_enums_never_persist(self):
         bad = []

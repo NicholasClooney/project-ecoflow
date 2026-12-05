@@ -6,6 +6,7 @@ short transactions; per-device advisory locks reject duplicate board writers.
 """
 
 import fcntl
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -22,6 +23,12 @@ DEFAULT_DIRECTORY = Path("captures/history")
 DATABASE = "history.sqlite3"
 RETENTION_SECONDS = 7 * 86400
 WAL_LIMIT = 4 * 1024 * 1024
+# A transaction is one <=8 KiB window or at most 16 deleted rows. Reserve
+# 1 MiB for their overflow, B-tree/index rebalancing and freelist pages before
+# starting it. Cooperating writers hold the same lock across this check/commit.
+WAL_RESERVE = 1024 * 1024
+DELETE_BATCH = 16
+MAINTENANCE_BATCHES = 16
 # This order is the on-disk v1 format. Append/change only with a schema migration.
 FIELDS = (
     "cms_batt_soc", "cms_batt_temp", "bms_min_cell_temp", "bms_max_cell_temp",
@@ -55,9 +62,11 @@ def _number(value, *, minimum=None, maximum=None, optional=False):
 
 
 def encode_window(row):
-    if type(row) is not dict or set(row) != {
+    if type(row) is not dict or set(row) - {"window_id"} != {
             "utc", "duration_s", "partial", "fields", "input_wh", "output_wh"}:
         raise ValueError("Invalid history window schema")
+    if "window_id" in row and (type(row["window_id"]) is not int or not 0 <= row["window_id"] < (1 << 63)):
+        raise ValueError("Invalid logical history window ID")
     _number(row["utc"], minimum=0, maximum=253402300799)
     _number(row["duration_s"], minimum=0, maximum=10.000001)
     if type(row["partial"]) is not bool or type(row["fields"]) is not dict:
@@ -73,12 +82,16 @@ def encode_window(row):
         if type(values) is not dict or set(values) != set(METRICS):
             raise ValueError("Invalid history field summary")
         for name in METRICS:
-            _number(values[name], optional=name != "coverage_s")
+            _number(values[name], minimum=-3.4028234663852886e38,
+                    maximum=3.4028234663852886e38, optional=name != "coverage_s")
         _number(values["coverage_s"], minimum=0, maximum=row["duration_s"] + 1e-6)
         packed.append([values[name] for name in METRICS])
     for name in ("input_wh", "output_wh"):
         _number(row[name], optional=True)
-    return json.dumps(packed, separators=(",", ":"), allow_nan=False)
+    encoded = json.dumps(packed, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > 8192:
+        raise ValueError("History window exceeds its bounded numeric schema")
+    return encoded
 
 
 def decode_fields(payload):
@@ -147,6 +160,16 @@ def _prepare_directory(root):
     root.chmod(0o700)
 
 
+def _private_metadata(path):
+    # Never open/close an active SQLite inode here: closing any descriptor can
+    # release this process's POSIX byte locks, including SQLite's SHM locks.
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("Invalid history file")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        os.chmod(path, 0o600, follow_symlinks=False)
+
+
 class HistoryStore:
     """Open on construction; close is idempotent. Errors latch in status().
 
@@ -163,8 +186,10 @@ class HistoryStore:
         self._now = now
         self._connection = None
         self._lock = None
+        self._write_lock = None
         self._error = None
         self._last_maintenance = None
+        self._maintenance_pending = False
         self._session = secrets.token_hex(16)
         try:
             _prepare_directory(self.directory)
@@ -190,39 +215,61 @@ class HistoryStore:
                     fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     raise HistoryStoreBusy("History is already recording this device") from None
-                os.close(_private_fd(self.path, os.O_RDWR | os.O_CREAT))
+                self._write_lock = _private_fd(self.directory / ".write.lock", os.O_RDWR | os.O_CREAT)
+                try:
+                    # Exclusive creation proves no SQLite connection owns this
+                    # inode yet. Existing files get metadata-only checks.
+                    os.close(_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL))
+                except FileExistsError:
+                    _private_metadata(self.path)
                 self._secure_sidecars()
                 self._connection = connect(self.path, timeout=0, isolation_level=None)
-                self._connection.execute("PRAGMA busy_timeout=0")
+                # Initialization alone may overlap an existing short writer.
+                self._connection.execute("PRAGMA busy_timeout=50")
                 version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1):
+                if version not in (0, 1, 2):
                     raise HistoryStoreError("Unsupported history schema; existing history was preserved")
+                if self._connection.execute("PRAGMA page_size").fetchone()[0] != 4096:
+                    raise HistoryStoreError("Unsupported history page size; existing history was preserved")
                 self._connection.execute("PRAGMA journal_mode=WAL")
                 self._connection.execute("PRAGMA synchronous=NORMAL")
                 self._connection.execute("PRAGMA wal_autocheckpoint=128")
                 self._connection.execute(f"PRAGMA journal_size_limit={WAL_LIMIT}")
                 self._connection.execute("PRAGMA foreign_keys=ON")
-                self._connection.executescript("""
-                    BEGIN IMMEDIATE;
-                    CREATE TABLE IF NOT EXISTS windows (
-                        id INTEGER PRIMARY KEY, device TEXT NOT NULL, session TEXT NOT NULL,
-                        utc REAL NOT NULL, duration_s REAL NOT NULL, partial INTEGER NOT NULL,
-                        fields TEXT NOT NULL, input_wh REAL, output_wh REAL);
-                    CREATE INDEX IF NOT EXISTS windows_time ON windows(utc);
-                    CREATE INDEX IF NOT EXISTS windows_device_time ON windows(device, utc);
-                    CREATE TABLE IF NOT EXISTS events (
-                        id INTEGER PRIMARY KEY, device TEXT NOT NULL, session TEXT NOT NULL,
-                        utc REAL NOT NULL, event TEXT NOT NULL, field TEXT,
-                        previous, value, initial INTEGER NOT NULL);
-                    CREATE INDEX IF NOT EXISTS events_time ON events(utc);
-                    CREATE INDEX IF NOT EXISTS events_device_time ON events(device, utc);
-                    PRAGMA user_version=1;
-                    COMMIT;
-                """)
+                with self._writer():
+                    self._connection.executescript("""
+                        BEGIN IMMEDIATE;
+                        CREATE TABLE IF NOT EXISTS windows (
+                            id INTEGER PRIMARY KEY, device TEXT NOT NULL, session TEXT NOT NULL,
+                            utc REAL NOT NULL, duration_s REAL NOT NULL, partial INTEGER NOT NULL,
+                            fields TEXT NOT NULL, input_wh REAL, output_wh REAL, window_id INTEGER);
+                        CREATE INDEX IF NOT EXISTS windows_time ON windows(utc);
+                        CREATE INDEX IF NOT EXISTS windows_device_time ON windows(device, utc);
+                        CREATE TABLE IF NOT EXISTS events (
+                            id INTEGER PRIMARY KEY, device TEXT NOT NULL, session TEXT NOT NULL,
+                            utc REAL NOT NULL, event TEXT NOT NULL, field TEXT,
+                            previous, value, initial INTEGER NOT NULL);
+                        CREATE INDEX IF NOT EXISTS events_time ON events(utc);
+                        CREATE INDEX IF NOT EXISTS events_device_time ON events(device, utc);
+                        COMMIT;
+                    """)
+                self._connection.execute("PRAGMA busy_timeout=0")
+                with self._writer():
+                    self._wal_guard()
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    columns = {row[1] for row in self._connection.execute("PRAGMA table_info(windows)")}
+                    if "window_id" not in columns:
+                        self._connection.execute("ALTER TABLE windows ADD COLUMN window_id INTEGER")
+                    # The partial index does not index legacy append-only rows.
+                    self._connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS windows_logical "
+                                             "ON windows(device,session,window_id) WHERE window_id IS NOT NULL")
+                    self._connection.execute("PRAGMA user_version=2")
+                    self._connection.execute("COMMIT")
+                self._connection.execute("PRAGMA busy_timeout=0")
                 self._secure_sidecars()
             finally:
                 os.close(init)
-            self.maintain()
+            self.maintain(complete=True)
         except (OSError, sqlite3.Error, HistoryStoreError) as exc:
             self._release()
             if isinstance(exc, HistoryStoreError):
@@ -239,7 +286,7 @@ class HistoryStore:
         for suffix in ("-wal", "-shm", "-journal"):
             path = Path(str(self.path) + suffix)
             if path.exists() or path.is_symlink():
-                os.close(_private_fd(path, os.O_RDWR))
+                _private_metadata(path)
 
     def _require_open(self):
         if self._error:
@@ -251,34 +298,65 @@ class HistoryStore:
         self._error = message
         raise HistoryStoreError(message) from None
 
-    def _wal_guard(self):
+    @contextmanager
+    def _writer(self, *, wait=True):
+        deadline = time.monotonic() + (0.05 if wait else 0)
+        while True:
+            try:
+                fcntl.flock(self._write_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise HistoryStoreBusy("History writer is temporarily busy; retry the operation") from None
+                time.sleep(0.001)
+        try:
+            yield
+        finally:
+            fcntl.flock(self._write_lock, fcntl.LOCK_UN)
+
+    def _wal_guard(self, *, defer=False):
         wal = Path(str(self.path) + "-wal")
-        if wal.exists() and wal.stat().st_size > WAL_LIMIT:
+        if wal.exists() and wal.stat().st_size > WAL_LIMIT - WAL_RESERVE:
             self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            if wal.exists() and wal.stat().st_size > WAL_LIMIT:
+            if wal.exists() and wal.stat().st_size > WAL_LIMIT - WAL_RESERVE:
+                if defer:
+                    return False
                 self._fail("History paused: a reader is preventing bounded WAL storage; close the reader and restart")
+        return True
 
     def _write(self, sql, values):
         self._require_open()
         try:
             self.maintain()
-            self._wal_guard()
-            self._connection.execute(sql, values)
-            self._secure_sidecars()
-            self._wal_guard()
+            with self._writer():
+                self._wal_guard()
+                self._connection.execute(sql, values)
+                self._secure_sidecars()
         except (OSError, sqlite3.Error):
             self._fail("History write failed; check free space and storage health, then restart")
 
     def write_window(self, row):
         packed = encode_window(row)
-        self._write("INSERT INTO windows(device,session,utc,duration_s,partial,fields,input_wh,output_wh) "
-                    "VALUES(?,?,?,?,?,?,?,?)", (self.device_id, self._session, float(row["utc"]),
+        self._require_open()
+        if row["utc"] + row["duration_s"] < self._now() - RETENTION_SECONDS:
+            return
+        sql = ("INSERT INTO windows(device,session,utc,duration_s,partial,fields,input_wh,output_wh,window_id) "
+               "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(device,session,window_id) WHERE window_id IS NOT NULL "
+               "DO UPDATE SET utc=excluded.utc,duration_s=excluded.duration_s,partial=excluded.partial,"
+               "fields=excluded.fields,input_wh=excluded.input_wh,output_wh=excluded.output_wh "
+               "WHERE windows.utc IS NOT excluded.utc OR windows.duration_s IS NOT excluded.duration_s "
+               "OR windows.partial IS NOT excluded.partial OR windows.fields IS NOT excluded.fields "
+               "OR windows.input_wh IS NOT excluded.input_wh OR windows.output_wh IS NOT excluded.output_wh")
+        self._write(sql, (self.device_id, self._session, float(row["utc"]),
                     float(row["duration_s"]), row["partial"], packed,
                     None if row["input_wh"] is None else float(row["input_wh"]),
-                    None if row["output_wh"] is None else float(row["output_wh"])))
+                    None if row["output_wh"] is None else float(row["output_wh"]), row.get("window_id")))
 
     def write_event(self, row):
         validate_event(row)
+        self._require_open()
+        if row["utc"] < self._now() - RETENTION_SECONDS:
+            return
         def scalar(value):
             if type(value) is int and not -(1 << 63) <= value < (1 << 63):
                 return float(value)
@@ -287,21 +365,39 @@ class HistoryStore:
                     "VALUES(?,?,?,?,?,?,?,?)", (self.device_id, self._session, float(row["utc"]),
                     row["event"], row.get("field"), scalar(row.get("previous")), scalar(row.get("value")), row["initial"]))
 
-    def maintain(self):
+    def maintain(self, *, complete=False):
         self._require_open()
         instant = self._now()
         _number(instant, minimum=0)
         if self._last_maintenance is not None and 0 <= instant - self._last_maintenance < 60:
             return
+        self._maintenance_pending = True
+        batches = 0
         try:
-            self._connection.execute("BEGIN IMMEDIATE")
-            # Whole windows crossing the retention boundary stay until their end expires.
-            self._connection.execute("DELETE FROM windows WHERE utc + duration_s < ?", (instant - RETENTION_SECONDS,))
-            self._connection.execute("DELETE FROM events WHERE utc < ?", (instant - RETENTION_SECONDS,))
-            self._connection.execute("COMMIT")
-            self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            self._wal_guard()
+            for table, age in (("windows", "utc + duration_s"), ("events", "utc")):
+                while True:
+                    with self._writer(wait=False):
+                        ids = [row[0] for row in self._connection.execute(
+                            f"SELECT id FROM {table} WHERE {age} < ? LIMIT ?",
+                            (instant - RETENTION_SECONDS, DELETE_BATCH)).fetchall()]
+                        if not ids:
+                            break
+                        if not self._wal_guard(defer=True):
+                            return
+                        self._connection.execute("BEGIN IMMEDIATE")
+                        self._connection.execute(
+                            f"DELETE FROM {table} WHERE id IN ({','.join('?' for _ in ids)})", ids)
+                        self._connection.execute("COMMIT")
+                        self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    batches += 1
+                    if not complete and batches >= MAINTENANCE_BATCHES:
+                        return
+            self._maintenance_pending = False
             self._last_maintenance = instant
+        except HistoryStoreBusy:
+            # Retention can retry on the next idle tick. It never drops a row
+            # submitted by the model and never permanently disables recording.
+            return
         except (OSError, sqlite3.Error):
             if self._connection.in_transaction:
                 self._connection.rollback()
@@ -311,6 +407,7 @@ class HistoryStore:
         result = dict(enabled=self._connection is not None and self._error is None,
                       error=self._error, bytes=0, window_count=0, event_count=0,
                       first_utc=None, last_utc=None, retention_days=7)
+        result["maintenance_pending"] = self._maintenance_pending
         try:
             for suffix in ("", "-wal", "-shm"):
                 path = Path(str(self.path) + suffix)
@@ -337,6 +434,9 @@ class HistoryStore:
             if self._lock is not None:
                 os.close(self._lock)
                 self._lock = None
+            if self._write_lock is not None:
+                os.close(self._write_lock)
+                self._write_lock = None
 
     def close(self):
         if self._connection is None:
