@@ -1,6 +1,6 @@
 """Bounded, receive-only history from raw samples, independent of board refresh.
 
-Windows are ten monotonic seconds from the first observation. A field's earlier
+Windows are ten monotonic seconds from each connection. A field's earlier
 value is integrated only when its next valid sample arrives within five seconds
 in the same connection. No tick, close, absent field or last sample extrapolates
 energy. Rows contain numeric allowlisted fields only; identity belongs to storage.
@@ -94,9 +94,11 @@ class HistoryAggregator:
     never copied. Timestamps must be finite, UTC must be nonnegative, and calls
     must arrive in monotonic order. Late/invalid observations are ignored.
 
-    Completed windows are delayed five seconds so a valid pair crossing their
+    Disconnect settles pending windows immediately; reconnect starts a new
+    window at its connection time. Completed windows are delayed five seconds
+    so a valid pair crossing their
     boundary can be split before writing. Empty windows are omitted. UTC window
-    labels use the initial UTC/monotonic anchor, so wall-clock jumps cannot change
+    labels use the connection UTC/monotonic anchor, so wall-clock jumps cannot change
     durations or integration. Event UTC is the observation's supplied UTC.
     """
 
@@ -138,6 +140,10 @@ class HistoryAggregator:
                 self._write_event({"utc": utc, "event": "connection", "field": "connection",
                                    "previous": self._connection, "value": state,
                                    "initial": self._connection is None})
+                if state == "disconnected":
+                    self._flush(monotonic, closing=True)
+                else:
+                    self._origin, self._utc_origin = monotonic, utc
                 self._connection = state
                 self._samples.clear()
                 self._reported_states.clear()
@@ -163,6 +169,7 @@ class HistoryAggregator:
         for field, value in readings.items():
             if not _valid(field, value):
                 self._samples.pop(field, None)
+                self._reported_states.pop(field, None)
                 continue
             previous = self._samples.get(field)
             continuous = previous is not None and 0 <= at - previous.at <= MAX_SAMPLE_GAP_SECONDS
@@ -237,6 +244,26 @@ class HistoryAggregator:
                                 "input_wh": energy("pow_in_sum_w"),
                                 "output_wh": energy("pow_out_sum_w")})
             del self._windows[index]
+
+    def invalidate(self, fields, *, monotonic, utc):
+        """Break known fields' sampling/edge baselines without writing rows.
+
+        ``fields`` is a list of fixed field names, or ``None`` to invalidate
+        every field. Unknown entries are ignored. Previously observed window
+        values remain evidence; no invalid or private value is retained.
+        """
+        if fields is not None and type(fields) is not list:
+            return
+        if not self._advance(monotonic, utc):
+            return
+        if fields is None:
+            self._samples.clear()
+            self._reported_states.clear()
+        else:
+            for field in fields:
+                if type(field) is str:
+                    self._samples.pop(field, None)
+                    self._reported_states.pop(field, None)
 
     def tick(self, *, monotonic, utc):
         if self._origin is not None and self._advance(monotonic, utc):
