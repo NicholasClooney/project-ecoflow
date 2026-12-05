@@ -1,0 +1,231 @@
+"""Offline history flows: raw measurements, explicit clocks and in-memory sinks."""
+
+import unittest
+
+from ecoflow_ble.board_history_model import HistoryAggregator
+
+
+class HistoryModelTests(unittest.TestCase):
+    def setUp(self):
+        self.windows, self.events = [], []
+        self.history = HistoryAggregator(self.windows.append, self.events.append)
+        self.connection("connected", 100)
+
+    def connection(self, state, at):
+        self.history.observe("connection", {"state": state}, monotonic=at, utc=1000 + at)
+
+    def sample(self, at, field="pow_in_sum_w", value=36, *, port=None, kind="power_candidate"):
+        reading = {"field": field, "value": value}
+        if port is not None:
+            reading["port"] = port
+        self.history.observe(kind, {"authenticated": True, "readings": [reading]},
+                             monotonic=at, utc=1000 + at)
+
+    def close(self, at):
+        self.history.close(monotonic=at, utc=1000 + at)
+
+    def test_crossing_window_integrates_prior_power_and_preserves_raw_peaks(self):
+        self.sample(108, value=36)
+        self.sample(112, value=72)
+        self.sample(114, value=0)
+        self.history.tick(monotonic=115, utc=1115)
+        self.assertEqual(len(self.windows), 1)
+        self.close(116)
+        first, second = self.windows
+        self.assertEqual((first["utc"], second["utc"]), (1100, 1110))
+        self.assertEqual((first["duration_s"], second["duration_s"]), (10, 6))
+        self.assertEqual((first["partial"], second["partial"]), (False, True))
+        self.assertAlmostEqual(first["input_wh"], 36 * 2 / 3600)
+        self.assertAlmostEqual(second["input_wh"], (36 * 2 + 72 * 2) / 3600)
+        self.assertIsNone(first["output_wh"])
+        self.assertEqual(second["fields"]["pow_in_sum_w"],
+                         {"last": 0, "mean": 54, "min": 0, "max": 72, "coverage_s": 4})
+
+    def test_refresh_and_close_never_extrapolate_last_sample(self):
+        self.sample(101)
+        for at in (102, 103, 105, 106, 115):
+            self.history.tick(monotonic=at, utc=1000 + at)
+        self.close(200)
+        self.assertEqual(len(self.windows), 1)
+        metric = self.windows[0]["fields"]["pow_in_sum_w"]
+        self.assertEqual(metric["coverage_s"], 0)
+        self.assertIsNone(metric["mean"])
+        self.assertIsNone(self.windows[0]["input_wh"])
+
+    def test_gap_longer_than_five_seconds_discards_entire_interval(self):
+        self.sample(101, value=100)
+        self.sample(106.001, value=80)
+        self.sample(110, value=60)
+        self.close(111)
+        self.assertAlmostEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 3.999)
+        self.assertAlmostEqual(self.windows[0]["input_wh"], 80 * 3.999 / 3600)
+        self.assertIsNone(self.windows[1]["input_wh"])
+
+    def test_five_second_pair_survives_tick_at_exact_freshness_boundary(self):
+        self.sample(105, value=36)
+        self.history.tick(monotonic=110, utc=1110)
+        self.sample(110, value=72)
+        self.history.tick(monotonic=115, utc=1115)
+        self.close(115)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 5)
+        self.assertAlmostEqual(self.windows[0]["input_wh"], .05)
+        self.assertIsNone(self.windows[1]["input_wh"])
+
+    def test_interleaved_partial_packets_preserve_independent_field_pairs(self):
+        self.sample(101, value=36)
+        self.sample(102, field="pow_out_sum_w", value=72)
+        self.sample(102.5, field="usb_pow", value=-10, port="C1")
+        self.history.observe("battery_candidate", {"authenticated": True, "readings": [],
+                             "presence": {"cms_chg_dsg_state": False}}, monotonic=103, utc=1103)
+        self.sample(104, field="usb_vol", value=20, port="C2")
+        self.sample(105, value=18)
+        self.sample(106, field="pow_out_sum_w", value=0)
+        self.sample(107, field="usb_pow", value=-20, port="C1")
+        self.close(108)
+        row = self.windows[0]
+        self.assertAlmostEqual(row["input_wh"], .04)
+        self.assertAlmostEqual(row["output_wh"], .08)
+        self.assertEqual(row["fields"]["C1.usb_pow"],
+                         {"last": -20, "mean": -10, "min": -20, "max": -10, "coverage_s": 4.5})
+        self.assertEqual(row["fields"]["C2.usb_vol"]["coverage_s"], 0)
+
+    def test_disconnect_and_reconnect_cannot_bridge_samples_or_invent_edges(self):
+        self.sample(101, value=36)
+        self.connection("disconnected", 102)
+        self.sample(102.5, value=900)
+        self.connection("connected", 103)
+        self.sample(104, value=0)
+        self.sample(105, value=36)
+        self.close(106)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 1)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["max"], 36)
+        self.assertEqual(self.windows[0]["input_wh"], 0)
+        self.assertEqual([e["event"] for e in self.events],
+                         ["connection", "connection", "connection", "input_restored"])
+        self.assertTrue(self.events[0]["initial"])
+        self.assertEqual(self.events[1]["previous"], "connected")
+
+    def test_state_edges_are_immediate_deduplicated_and_initial_after_gaps(self):
+        self.sample(101, field="cms_chg_dsg_state", value=2, kind="battery_candidate")
+        self.assertEqual(self.events[-1], {"utc": 1101, "event": "state_change",
+                         "field": "cms_chg_dsg_state", "previous": None, "value": 2, "initial": True})
+        for i in range(1, 101):
+            self.sample(101 + i / 100, field="cms_chg_dsg_state", value=2, kind="battery_candidate")
+        self.assertEqual(len(self.events), 2)
+        self.sample(103, field="cms_chg_dsg_state", value=1, kind="battery_candidate")
+        self.assertFalse(self.events[-1]["initial"])
+        self.assertEqual(self.events[-1]["previous"], 2)
+        self.sample(109, field="cms_chg_dsg_state", value=2, kind="battery_candidate")
+        self.assertTrue(self.events[-1]["initial"])
+        self.assertIsNone(self.events[-1]["previous"])
+
+    def test_zero_and_restore_emit_only_real_fresh_edges(self):
+        for at, value in ((101, 0), (102, 0), (103, 10), (104, 12), (105, 0),
+                          (106, 0), (112, 10), (113, -10), (114, 0)):
+            self.sample(at, value=value)
+        edges = [e for e in self.events if e["field"] == "pow_in_sum_w"]
+        self.assertEqual([e["event"] for e in edges], ["input_restored", "input_zero", "input_zero"])
+        self.assertEqual([e["utc"] for e in edges], [1103, 1105, 1114])
+        self.assertTrue(all(not e["initial"] for e in edges))
+
+    def test_soc_battery_and_every_port_are_allowlisted_without_identity(self):
+        self.history.observe("soc_candidate", {"authenticated": True, "value": 75,
+                             "device_id": "synthetic-private-identity"}, monotonic=101, utc=1101)
+        for field, value in (("cms_batt_temp", -2), ("bms_min_cell_temp", 21),
+                             ("bms_max_cell_temp", 24), ("bms_min_mos_temp", 25),
+                             ("bms_max_mos_temp", 28), ("pow_get_bms", -2.5),
+                             ("bms_chg_dsg_state", 2), ("cms_chg_dsg_state", 1),
+                             ("cms_max_chg_soc", 80)):
+            self.sample(102, field=field, value=value, kind="battery_candidate")
+        for port in ("C1", "C2", "C3", "C4", "A1", "Pogo"):
+            for field, value in (("usb_pow", 10), ("usb_vol", 5), ("usb_amp", 2)):
+                self.sample(103, field=field, value=value, port=port)
+        self.sample(104, field="private_serial", value=123)
+        self.close(105)
+        self.assertEqual(len(self.windows[0]["fields"]), 28)
+        self.assertNotIn("synthetic-private-identity", repr(self.windows + self.events))
+        self.assertNotIn("private_serial", repr(self.windows + self.events))
+        self.assertEqual(self.windows[0]["fields"]["cms_batt_temp"]["last"], -2)
+
+    def test_invalid_known_values_break_only_their_own_continuity(self):
+        self.sample(101)
+        self.sample(101, field="pow_out_sum_w", value=72)
+        self.sample(102, value=float("nan"))
+        self.sample(103, value=36)
+        self.sample(104, field="pow_out_sum_w", value=72)
+        self.close(105)
+        self.assertIsNone(self.windows[0]["input_wh"])
+        self.assertAlmostEqual(self.windows[0]["output_wh"], .06)
+
+    def test_ambiguous_duplicate_field_is_not_a_sample(self):
+        self.sample(101)
+        self.history.observe("power_candidate", {"authenticated": True, "readings": [
+            {"field": "pow_in_sum_w", "value": 36}, {"field": "pow_in_sum_w", "value": 36}]},
+            monotonic=102, utc=1102)
+        self.sample(103)
+        self.close(104)
+        self.assertIsNone(self.windows[0]["input_wh"])
+
+    def test_untrusted_and_late_observations_never_refresh_or_leak(self):
+        self.sample(101)
+        self.history.observe("soc_candidate", {"authenticated": False, "value": 80}, monotonic=102, utc=1102)
+        self.history.observe("secret", {"value": "private"}, monotonic=10000, utc=1102)
+        self.history.observe("connection", {"state": "private"}, monotonic=10000, utc=1102)
+        self.history.observe("soc_candidate", None, monotonic=10000, utc=1102)
+        self.history.tick(monotonic=102, utc=1102)
+        self.sample(101.5, value=99)
+        self.sample(103)
+        self.close(104)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 2)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["max"], 36)
+        self.assertNotIn("private", repr(self.windows + self.events))
+
+    def test_malformed_readings_and_duplicate_connection_do_not_reset_valid_pairs(self):
+        self.sample(101)
+        self.connection("connected", 102)
+        for readings in (None, [], [None, {"field": []}, {"field": "usb_pow", "port": "unknown", "value": 2}]):
+            self.history.observe("power_candidate", {"authenticated": True, "readings": readings},
+                                 monotonic=102, utc=1102)
+        self.sample(103)
+        self.close(104)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 2)
+        self.assertEqual(len(self.events), 1)
+
+    def test_wall_clock_jumps_do_not_change_window_duration_or_energy(self):
+        self.history.observe("power_candidate", {"authenticated": True, "readings": [
+            {"field": "pow_in_sum_w", "value": 36}]}, monotonic=108, utc=99999)
+        self.history.observe("power_candidate", {"authenticated": True, "readings": [
+            {"field": "pow_in_sum_w", "value": 36}]}, monotonic=112, utc=200)
+        self.history.close(monotonic=113, utc=201)
+        self.assertEqual([w["utc"] for w in self.windows], [1100, 1110])
+        self.assertEqual([w["duration_s"] for w in self.windows], [10, 3])
+        self.assertAlmostEqual(sum(w["input_wh"] for w in self.windows), .04)
+
+    def test_empty_close_and_repeated_close_are_safe(self):
+        windows, events = [], []
+        empty = HistoryAggregator(windows.append, events.append)
+        empty.tick(monotonic=100, utc=1100)
+        empty.close(monotonic=101, utc=1101)
+        empty.close(monotonic=102, utc=1102)
+        empty.observe("connection", {"state": "connected"}, monotonic=103, utc=1103)
+        self.assertEqual((windows, events), ([], []))
+        self.sample(101)
+        self.close(102)
+        self.close(103)
+        self.sample(104)
+        self.assertEqual(len(self.windows), 1)
+
+    def test_invalid_timestamps_and_values_do_not_poison_later_samples(self):
+        for bad in (float("nan"), float("inf"), 10 ** 1000, True, "123", None):
+            self.history.tick(monotonic=bad, utc=1101)
+            self.history.tick(monotonic=101, utc=bad)
+            self.sample(101, value=bad)
+        self.history.tick(monotonic=101, utc=-1)
+        self.sample(102)
+        self.sample(103)
+        self.close(104)
+        self.assertEqual(self.windows[0]["fields"]["pow_in_sum_w"]["coverage_s"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
