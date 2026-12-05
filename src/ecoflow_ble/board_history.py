@@ -8,6 +8,10 @@ def public_history(value):
     source = value if type(value) is dict else {}
     result = {key: source.get(key) if type(source.get(key)) is bool else False
               for key in ("enabled", "error")}
+    # Storage may return a fixed error string instead of raising. Expose only
+    # its presence; native messages or local paths must never reach the UI.
+    if type(source.get("error")) is str and source["error"]:
+        result["error"] = True
     result["retention_days"] = 7
     result["bytes"] = (source["bytes"] if type(source.get("bytes")) is int
                        and 0 <= source["bytes"] <= 2**53 - 1 else None)
@@ -19,6 +23,7 @@ class BoardHistory:
                  make_store=None, make_aggregator=None, now=time.monotonic, utc=time.time):
         self.state, self.now, self.utc = state, now, utc
         self.store = self.aggregator = None
+        self.observed_clock = None
         self.closed = False
         state.history = self
         state.history_status = public_history({"enabled": enabled})
@@ -39,6 +44,8 @@ class BoardHistory:
 
     def _status(self):
         self.state.history_status = public_history(self.store.status())
+        if self.state.history_status["error"]:
+            self._fail()
 
     def _fail(self):
         self.state.history_status["error"] = True
@@ -57,15 +64,31 @@ class BoardHistory:
         if self.active:
             try:
                 self.aggregator.observe(kind, data, monotonic=monotonic, utc=utc)
+                if self.observed_clock is None or monotonic >= self.observed_clock[0]:
+                    self.observed_clock = monotonic, utc
             except Exception:
                 self._fail()
 
     def tick(self, *, monotonic, utc):
         if self.active:
             try:
-                self.aggregator.tick(monotonic=monotonic, utc=utc)
+                # Receipt timestamps may precede their dispatch into collect_board.
+                # A wall-clock timer is not proof that the producer queue is empty:
+                # advancing beyond observed input would discard those queued rows.
+                if self.observed_clock is not None:
+                    received_at, received_utc = self.observed_clock
+                    self.aggregator.tick(monotonic=received_at, utc=received_utc)
                 self.store.maintain()
                 self._status()
+            except Exception:
+                self._fail()
+
+    def invalidate(self, fields, *, monotonic, utc):
+        if self.active:
+            try:
+                self.aggregator.invalidate(fields, monotonic=monotonic, utc=utc)
+                if self.observed_clock is None or monotonic >= self.observed_clock[0]:
+                    self.observed_clock = monotonic, utc
             except Exception:
                 self._fail()
 

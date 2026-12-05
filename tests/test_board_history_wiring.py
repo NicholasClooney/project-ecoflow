@@ -11,8 +11,11 @@ from types import SimpleNamespace
 
 from ecoflow_ble.board import collect_board, demo, main
 from ecoflow_ble.board_history import BoardHistory
+from ecoflow_ble.board_history_query import query_history
+from ecoflow_ble.board_history_store import HistoryStore
 from ecoflow_ble.board_view import BoardState, render_board
 from ecoflow_ble.board_web import _public_snapshot
+from ecoflow_ble.display import DISPLAY_ROUTE_TEXT
 from test_board_web_cli import evidence_directory
 
 
@@ -26,6 +29,8 @@ def history(state, received, *, failure=None):
             raise OSError("private-marker")
     def status():
         perform("status")
+        if failure == "status_return":
+            return {"enabled": False, "error": "private-marker", "bytes": 0}
         return {"enabled": True, "error": False, "bytes": 12345,
                 "device": "private-marker", "path": "private-marker"}
     store = SimpleNamespace(
@@ -36,6 +41,7 @@ def history(state, received, *, failure=None):
         perform("observe")
         received.append((kind, data, clock))
     model = SimpleNamespace(observe=observe, tick=lambda **clock: perform("tick"),
+                            invalidate=lambda fields, **clock: perform("invalidate"),
                             close=lambda **clock: perform("flush"))
     def open_store(*args):
         perform("open")
@@ -45,6 +51,96 @@ def history(state, received, *, failure=None):
 
 
 class HistoryWiringFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_collector_writes_real_private_storage_and_local_query_reads_raw_coverage(self):
+        instant = [100.0]
+        state = BoardState(now=lambda: instant[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history"
+            with BoardHistory(state, directory=root, device_identity="synthetic-device",
+                make_store=lambda path, device: HistoryStore(path, device, now=lambda: 1000 + instant[0])):
+                async def session(emit):
+                    emit("protocol_stage", status="owned_account_authenticated")
+                    demo(state, now=instant[0], emit=emit)
+                    instant[0] = 103
+                    demo(state, now=instant[0], emit=emit)
+                    emit("connection_lost", disconnected_at=instant[0])
+                await collect_board(session, state=state, now=lambda: instant[0], utc=lambda: 1000 + instant[0])
+            self.assertFalse(state.history_status["error"])
+            self.assertGreater(state.history_status["bytes"], 0)
+            rows = list(query_history(root, 1099, 1104))
+            windows = [row for row in rows if row["kind"] == "window"]
+            self.assertEqual(sum(row["C1.usb_pow.coverage_s"] for row in windows), 3)
+            self.assertEqual(windows[0]["C1.usb_pow.last"], -24.5)
+            self.assertNotIn("synthetic-device", json.dumps(rows))
+
+    async def test_invalid_samples_break_only_known_authenticated_continuity(self):
+        for problem in ("nan", "parse_failure", "unauthenticated", "absent", "unknown"):
+            with self.subTest(problem=problem):
+                instant, windows, events, recorded = [100.0], [], [], []
+                state = BoardState(now=lambda: instant[0])
+                store = SimpleNamespace(write_window=windows.append, write_event=events.append,
+                    status=lambda: {"enabled": True, "error": False, "bytes": 100},
+                    maintain=lambda: None, close=lambda: None)
+                with BoardHistory(state, directory="unused", device_identity="synthetic",
+                                  make_store=lambda *args: store):
+                    async def session(emit):
+                        def sample():
+                            emit("power_candidate", authenticated=True, readings=[
+                                {"field": "pow_in_sum_w", "value": 36},
+                                {"field": "pow_out_sum_w", "value": 12}])
+                        emit("protocol_stage", status="owned_account_authenticated")
+                        sample()
+                        instant[0] = 101
+                        if problem == "parse_failure":
+                            emit("board_diagnostic", observation={"authenticated": True,
+                                "route": DISPLAY_ROUTE_TEXT, "length": 40, "recognized_route": True,
+                                "parse_failure": True, "recordable": False, "retained_fields": [], "unknown_fields": []})
+                        else:
+                            emit("power_candidate", authenticated=problem != "unauthenticated", readings=([]
+                                if problem == "absent" else [{"field": "unknown" if problem == "unknown" else "pow_in_sum_w",
+                                                             "value": float("nan")}]))
+                        instant[0] = 103
+                        sample()
+                    await collect_board(session, state=state, now=lambda: instant[0],
+                        utc=lambda: 1000 + instant[0], record=lambda kind, **data: recorded.append((kind, data)))
+                self.assertFalse(state.history_status["error"])
+                metric = windows[0]["fields"]
+                self.assertEqual(metric["pow_in_sum_w"]["coverage_s"], 0 if problem in {"nan", "parse_failure"} else 3)
+                self.assertEqual(metric["pow_out_sum_w"]["coverage_s"], 0 if problem == "parse_failure" else 3)
+                self.assertEqual(windows[0]["input_wh"], None if problem in {"nan", "parse_failure"} else .03)
+                self.assertNotIn("NaN", json.dumps(recorded))
+
+    async def test_idle_tick_does_not_discard_queued_samples_or_their_disconnect_time(self):
+        instant, windows, events, recorded = [100.0], [], [], []
+        state = BoardState(now=lambda: instant[0])
+        store = SimpleNamespace(write_window=windows.append, write_event=events.append,
+                                status=lambda: {"enabled": True, "error": False, "bytes": 100},
+                                maintain=lambda: None, close=lambda: None)
+        ticked = asyncio.Event()
+        async def sleep(seconds):
+            ticked.set()
+            await asyncio.Event().wait()
+        with BoardHistory(state, directory="unused", device_identity="synthetic",
+                          make_store=lambda *args: store):
+            async def session(emit):
+                emit("protocol_stage", status="owned_account_authenticated")
+                emit("soc_candidate", authenticated=True, value=50, frame_received_at=100)
+                # The frame and disconnect were received before the independently
+                # scheduled UI/maintenance clock, but are dispatched afterwards.
+                instant[0] = 101
+                await ticked.wait()
+                emit("soc_candidate", authenticated=True, value=55, frame_received_at=100.9)
+                emit("connection_lost", disconnected_at=100.95)
+            await collect_board(session, state=state, now=lambda: instant[0],
+                                utc=lambda: 1000 + instant[0], sleep=sleep,
+                                record=lambda kind, **data: recorded.append(data["value"]))
+        self.assertEqual(recorded, [50, 55])
+        metric = windows[0]["fields"]["cms_batt_soc"]
+        self.assertEqual(metric["last"], 55)
+        self.assertAlmostEqual(metric["coverage_s"], .9)
+        self.assertEqual(events[-1]["value"], "disconnected")
+        self.assertAlmostEqual(events[-1]["utc"], 1100.95)
+
     async def test_real_aggregator_counts_only_observed_demo_pairs_across_reconnection(self):
         instant, windows, events = [10.0], [], []
         state = BoardState(now=lambda: instant[0])
@@ -98,7 +194,7 @@ class HistoryWiringFlows(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(state.history_status["error"])
 
     async def test_history_failures_remain_visible_while_collector_and_manual_recording_continue(self):
-        for failure in ("open", "status", "observe", "tick", "maintain", "flush", "close"):
+        for failure in ("open", "status", "status_return", "observe", "tick", "maintain", "flush", "close"):
             with self.subTest(failure=failure):
                 state, received, recorded = BoardState(now=lambda: 10), [], []
                 with history(state, received, failure=failure) as local:
@@ -184,6 +280,29 @@ class HistoryCLIFlows(unittest.TestCase):
 
 
 class HistoryStatusFlows(unittest.TestCase):
+    def test_first_failed_status_poll_marks_history_failed_and_keeps_its_text_private(self):
+        state, unavailable = BoardState(), [False]
+        store = SimpleNamespace(write_window=forbidden, write_event=forbidden,
+            status=lambda: {"enabled": not unavailable[0], "error": "private-marker" if unavailable[0] else None},
+            maintain=lambda: None, close=lambda: None)
+        with BoardHistory(state, directory="unused", device_identity="synthetic",
+                          make_store=lambda *args: store) as local:
+            self.assertFalse(state.history_status["error"])
+            unavailable[0] = True
+            local.tick(monotonic=101, utc=1101)
+            public = _public_snapshot(state.snapshot(now=state._now()))
+            self.assertTrue(public["history"]["error"])
+            self.assertNotIn("private-marker", json.dumps(public))
+
+    def test_returned_error_is_visible_immediately_without_exposing_text(self):
+        state = BoardState()
+        with history(state, [], failure="status_return"):
+            visible = render_board(state, now=state._now(), width=100, color=False)
+            self.assertIn("History 7d · failed", visible)
+            public = _public_snapshot(state.snapshot(now=state._now()))
+            self.assertTrue(public["history"]["error"])
+            self.assertNotIn("private-marker", visible + json.dumps(public))
+
     def test_http_exposes_only_bounded_status_not_private_store_details(self):
         state = BoardState()
         state.history_status = {"enabled": True, "error": True, "bytes": 12345,

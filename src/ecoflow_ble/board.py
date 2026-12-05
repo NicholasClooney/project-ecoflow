@@ -315,6 +315,36 @@ def candidate_event(event, data):
     return candidate
 
 
+def invalid_history_fields(event, data):
+    """Name malformed known fields without forwarding their values or metadata."""
+    from ecoflow_ble.display import BATTERY_FIELDS, PORT_FIELDS, PORT_VALUES, TOTAL_FIELDS
+    if data.get("authenticated") is not True:
+        return ()
+    if event == "soc_candidate":
+        if "value" in data and candidate_event(event, {"authenticated": True, "value": data["value"]}) is None:
+            return ("cms_batt_soc",)
+        return ()
+    if event not in {"power_candidate", "battery_candidate"} or type(data.get("readings")) is not list:
+        return ()
+    names = {name for name, _ in BATTERY_FIELDS.values()} if event == "battery_candidate" else set(TOTAL_FIELDS.values())
+    ports = set(PORT_FIELDS.values())
+    port_names = {name for name, _ in PORT_VALUES.values()}
+    invalid = set()
+    for item in data["readings"][:20]:
+        if not isinstance(item, Mapping) or type(item.get("field")) is not str:
+            continue
+        name, port = item["field"], item.get("port")
+        if name in names and port is None:
+            field = name
+        elif event == "power_candidate" and name in port_names and type(port) is str and port in ports:
+            field = f"{port}.{name}"
+        else:
+            continue
+        if candidate_event(event, {"authenticated": True, "readings": [item]}) is None:
+            invalid.add(field)
+    return tuple(sorted(invalid))
+
+
 async def collect_board(operation, *, state, now=time.monotonic, utc=time.time,
                         sleep=asyncio.sleep, record=None):
     """Collect one authenticated session independently of any UI, on this loop."""
@@ -369,12 +399,20 @@ async def collect_board(operation, *, state, now=time.monotonic, utc=time.time,
                 if safe is not None and safe["recognized_route"] and safe["parse_failure"]:
                     state.observe("battery_candidate", {"authenticated": True, "readings": []},
                                   received_at=received_at)
+                    if history is not None:
+                        history.invalidate(None, monotonic=received_at,
+                                           utc=utc() - max(0, now() - received_at))
                 if record is not None:
                     safe = recordable_observation(observation)
                     if safe is not None:
                         record(event, observation=safe)
             return
         candidate = candidate_event(event, data)
+        if history is not None and state.connection == "connected":
+            invalid = invalid_history_fields(event, data)
+            if invalid:
+                history.invalidate(list(invalid), monotonic=received_at,
+                                   utc=utc() - max(0, now() - received_at))
         if candidate is not None:
             state.observe(event, candidate, received_at=received_at)
             if history is not None and state.connection == "connected":
