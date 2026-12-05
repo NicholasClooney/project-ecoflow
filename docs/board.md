@@ -101,6 +101,21 @@ manual REC continue; restart to retry. Old rows are pruned at startup and during
 monitoring, including idle periods. Logical deletion may leave reusable database
 pages, so size is not a per-row payload estimate or a fixed capacity promise.
 
+Measured synthetic storage reference (SQLite 3.53.1 on APFS): one anonymous
+device, 30 fields with all five summary metrics, one event per hour, and unique
+10-second windows. The writer simulated 15 continuous days (129,600 windows).
+
+| Simulated duration | Database + WAL + SHM logical bytes | Decimal MB |
+| --- | ---: | ---: |
+| 24 hours | 14,404,904 | 14.4 |
+| 7 days | 97,394,008 | 97.4 |
+| 15 days | 97,676,632 | 97.7 |
+
+Seven-day pruning and SQLite page reuse kept the measured day-14 and day-15
+footprints equal. These are synthetic measurements, not a device capacity
+guarantee. Filesystem allocated space can be larger; checkpointing and closing
+can also change WAL/SHM sizes.
+
 Query locally, using local ISO date/time bounds (replace these example dates):
 
 ```sh

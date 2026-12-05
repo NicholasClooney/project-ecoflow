@@ -15,7 +15,7 @@ class InstalledCommandTests(unittest.TestCase):
             "ecoflow-inspect": "protocol", "ecoflow-type7": "type7",
             "ecoflow-type7-session": "type7_auth", "ecoflow-account": "account_tool",
             "ecoflow-battery-sample": "battery_sample", "ecoflow-sample": None,
-            "ecoflow-board": "board",
+            "ecoflow-board": "board", "ecoflow-history": "board_history_query",
         }
         env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
         with tempfile.TemporaryDirectory() as directory:

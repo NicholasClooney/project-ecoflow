@@ -79,7 +79,7 @@ settings. There is no automatic reconnect; monitoring stops when the process exi
 
 **Known issue in v1.0.0:** partial telemetry packets can interrupt discharge
 counting and timing while the displayed state still says Discharging. These
-statistics may undercount; a follow-up fix is being prepared.
+statistics may undercount in that release; the current source fixes this issue.
 
 ## Recording
 
@@ -90,8 +90,16 @@ analysis—not credentials, session keys, or complete decrypted packets.
 
 A recording made with the earlier format used **about 2.1 MB per 10 minutes**
 (12.8 MB/hour). The current diagnostic format can be larger; use REC's size
-indicator for your actual rate. Recording is manual in v1.0.0; automatic
-seven-day history is not included. See [recording details](docs/board.md).
+indicator for your actual rate.
+
+The current source also saves automatic rolling **seven-day history** by default
+in private, Git-ignored `captures/history/`; `--no-history` disables it for this
+run, independently of manual REC. This feature is not included in v1.0.0.
+A synthetic seven-day run used **97,394,008 bytes** of SQLite DB + WAL + SHM
+logical storage (one anonymous device, 10-second windows, 30 fields with five
+statistics each, one event/hour; SQLite 3.53.1 on APFS). This is a measured
+reference, not a device capacity promise. See [history and local CSV queries](docs/board.md#automatic-local-history)
+for the measurement details and retention behavior.
 
 ## Compatibility
 
