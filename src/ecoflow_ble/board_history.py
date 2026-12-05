@@ -23,7 +23,6 @@ class BoardHistory:
                  make_store=None, make_aggregator=None, now=time.monotonic, utc=time.time):
         self.state, self.now, self.utc = state, now, utc
         self.store = self.aggregator = None
-        self.observed_clock = None
         self.closed = False
         state.history = self
         state.history_status = public_history({"enabled": enabled})
@@ -64,20 +63,16 @@ class BoardHistory:
         if self.active:
             try:
                 self.aggregator.observe(kind, data, monotonic=monotonic, utc=utc)
-                if self.observed_clock is None or monotonic >= self.observed_clock[0]:
-                    self.observed_clock = monotonic, utc
             except Exception:
                 self._fail()
 
     def tick(self, *, monotonic, utc):
         if self.active:
             try:
-                # Receipt timestamps may precede their dispatch into collect_board.
-                # A wall-clock timer is not proof that the producer queue is empty:
-                # advancing beyond observed input would discard those queued rows.
-                if self.observed_clock is not None:
-                    received_at, received_utc = self.observed_clock
-                    self.aggregator.tick(monotonic=received_at, utc=received_utc)
+                # Tick publishes an idempotent snapshot of observed coverage;
+                # the model keeps its receipt watermark separate, so queued
+                # samples can still amend that same logical window afterwards.
+                self.aggregator.tick(monotonic=monotonic, utc=utc)
                 self.store.maintain()
                 self._status()
             except Exception:
@@ -87,8 +82,6 @@ class BoardHistory:
         if self.active:
             try:
                 self.aggregator.invalidate(fields, monotonic=monotonic, utc=utc)
-                if self.observed_clock is None or monotonic >= self.observed_clock[0]:
-                    self.observed_clock = monotonic, utc
             except Exception:
                 self._fail()
 

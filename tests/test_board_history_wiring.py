@@ -51,6 +51,102 @@ def history(state, received, *, failure=None):
 
 
 class HistoryWiringFlows(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_snapshots_are_queryable_and_expired_windows_never_reappear(self):
+        instant = [0.0]
+        state = BoardState(now=lambda: instant[0])
+        waits = asyncio.Queue()
+        async def sleep(seconds):
+            future = asyncio.get_running_loop().create_future()
+            await waits.put(future)
+            await future
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history"
+            with BoardHistory(state, directory=root, device_identity="synthetic-device",
+                make_store=lambda path, device: HistoryStore(path, device, now=lambda: 1000 + instant[0])):
+                async def session(emit):
+                    emit("protocol_stage", status="owned_account_authenticated")
+                    for at, soc in ((1, 50), (3, 55)):
+                        instant[0] = at
+                        emit("soc_candidate", authenticated=True, value=soc)
+                    pending = None
+                    for at in (16, 1000, 605000, 605001):
+                        instant[0] = at
+                        if pending is not None:
+                            pending.set_result(None)
+                        pending = await waits.get()
+                        rows = list(query_history(root, 999, 1000 + at))
+                        windows = [row for row in rows if row["kind"] == "window"]
+                        self.assertEqual(len(windows), 1 if at < 605000 else 0)
+                        if windows:
+                            self.assertEqual(windows[0]["cms_batt_soc.last"], 55)
+                            self.assertEqual(windows[0]["cms_batt_soc.coverage_s"], 2)
+                        if at == 605000:
+                            # Even an extremely delayed queued callback cannot
+                            # resurrect a window already outside retention.
+                            emit("soc_candidate", authenticated=True, value=56, frame_received_at=4)
+                    emit("connection_lost", disconnected_at=4.5)
+                await collect_board(session, state=state, now=lambda: instant[0],
+                                    utc=lambda: 1000 + instant[0], sleep=sleep)
+            self.assertFalse(state.history_status["error"])
+            self.assertFalse(any(row["kind"] in {"window", "event"}
+                                 for row in query_history(root, 999, 606002)))
+
+    async def test_late_sample_and_disconnect_amend_one_already_queryable_window(self):
+        instant = [0.0]
+        state = BoardState(now=lambda: instant[0])
+        waits = asyncio.Queue()
+        async def sleep(seconds):
+            future = asyncio.get_running_loop().create_future()
+            await waits.put(future)
+            await future
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history"
+            with BoardHistory(state, directory=root, device_identity="synthetic-device",
+                make_store=lambda path, device: HistoryStore(path, device, now=lambda: 1000 + instant[0])):
+                async def session(emit):
+                    emit("protocol_stage", status="owned_account_authenticated")
+                    for at, soc in ((1, 50), (3, 55)):
+                        instant[0] = at
+                        emit("soc_candidate", authenticated=True, value=soc)
+                    instant[0] = 16
+                    pending = await waits.get()
+                    initial = [row for row in query_history(root, 999, 1020) if row["kind"] == "window"]
+                    self.assertEqual(len(initial), 1)
+                    self.assertEqual(initial[0]["cms_batt_soc.last"], 55)
+                    emit("soc_candidate", authenticated=True, value=56, frame_received_at=4)
+                    instant[0] = 17
+                    pending.set_result(None)
+                    await waits.get()
+                    amended = [row for row in query_history(root, 999, 1020) if row["kind"] == "window"]
+                    self.assertEqual(len(amended), 1)
+                    self.assertEqual(amended[0]["cms_batt_soc.last"], 56)
+                    self.assertEqual(amended[0]["cms_batt_soc.coverage_s"], 3)
+                    emit("connection_lost", disconnected_at=4.5)
+                    final = [row for row in query_history(root, 999, 1020) if row["kind"] == "window"]
+                    self.assertEqual(len(final), 1)
+                    self.assertEqual(final[0]["end_utc"], 1004.5)
+                await collect_board(session, state=state, now=lambda: instant[0],
+                                    utc=lambda: 1000 + instant[0], sleep=sleep)
+            self.assertFalse(state.history_status["error"])
+
+    async def test_two_board_runs_at_same_utc_do_not_overwrite_each_other(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history"
+            for value in (50, 60):
+                instant = [0.0]
+                state = BoardState(now=lambda: instant[0])
+                with BoardHistory(state, directory=root, device_identity="synthetic-device",
+                    make_store=lambda path, device: HistoryStore(path, device, now=lambda: 1000 + instant[0])):
+                    async def session(emit):
+                        emit("protocol_stage", status="owned_account_authenticated")
+                        emit("soc_candidate", authenticated=True, value=value)
+                        instant[0] = 2
+                        emit("soc_candidate", authenticated=True, value=value)
+                    await collect_board(session, state=state, now=lambda: instant[0], utc=lambda: 1000 + instant[0])
+                self.assertFalse(state.history_status["error"])
+            windows = [row for row in query_history(root, 999, 1003) if row["kind"] == "window"]
+            self.assertEqual(sorted(row["cms_batt_soc.last"] for row in windows), [50, 60])
+
     async def test_collector_writes_real_private_storage_and_local_query_reads_raw_coverage(self):
         instant = [100.0]
         state = BoardState(now=lambda: instant[0])

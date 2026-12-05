@@ -87,10 +87,11 @@ Field names and signs remain candidate interpretations. Coverage and energy
 require two valid samples of the same field at most five seconds apart in the
 same continuous connection. Missing values are not zero; a stopped board is
 **unmonitored**, and SOC before/after a gap does not prove what happened inside it.
-Disconnect and exit flush the partial window. With no newly observed samples,
-the tail window waits for the next observation or disconnect/exit: the maintenance
-clock never advances past queued samples based only on wall time. Cleanup and
-size status still run while idle. No background collector runs after exit.
+Disconnect and exit flush the partial window. Idle monitoring publishes the
+already observed summary after the window closes and its five-second settling
+period ends. A delayed queued sample updates that same window; it does not
+create a duplicate or gain coverage from the idle clock. Cleanup and size
+status still run while idle. No background collector runs after exit.
 
 TUI and Web show history enabled/disabled/failed separately from REC, a seven-day
 retention label, and actual database + WAL + SHM bytes (including SQLite indexes
