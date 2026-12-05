@@ -13,6 +13,7 @@ import unittest
 
 from ecoflow_ble.board_history_store import (
     DATABASE, FIELDS, RETENTION_SECONDS, WAL_LIMIT, HistoryStore, HistoryStoreBusy, HistoryStoreError,
+    encode_window,
 )
 from ecoflow_ble.board_history_query import query_history
 
@@ -140,6 +141,85 @@ else:
             restarted.maintain()
             self.assertEqual(restarted.status()["window_count"], 0)
         self.assertEqual(manual.read_text(), "private manual capture")
+
+    def test_seven_days_of_current_full_windows_do_not_starve_expired_event_cleanup(self):
+        with self.open() as store:
+            device = store.device_id
+        full = window()
+        full["fields"] = {field: dict(last=42.1234567891, mean=42.1234567891,
+                                     min=40.1234567891, max=45.1234567891, coverage_s=10)
+                          for field in FIELDS}
+        payload = encode_window(full)
+        self.assertGreaterEqual(len(payload), 1831)
+        # Populate a closed, synthetic v2 DB in one transaction so this scale
+        # regression measures maintenance rather than 60,480 fixture commits.
+        connection = sqlite3.connect(self.root / DATABASE)
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.executemany(
+            "INSERT INTO windows(device,session,utc,duration_s,partial,fields,window_id) VALUES(?,?,?,?,?,?,?)",
+            ((device, "synthetic", 1000 + index * 10, 10, 0, payload, index) for index in range(60480)))
+        connection.execute(
+            "INSERT INTO windows(device,session,utc,duration_s,partial,fields,window_id) VALUES(?,?,?,?,?,?,?)",
+            (device, "synthetic", 995, 10, 0, payload, 60480))
+        connection.execute(
+            "INSERT INTO windows(device,session,utc,duration_s,partial,fields,window_id) VALUES(?,?,?,?,?,?,?)",
+            (device, "synthetic", 900, 10, 0, payload, 60481))
+        connection.execute(
+            "INSERT INTO events(device,session,utc,event,field,value,initial) VALUES(?,?,?,?,?,?,?)",
+            (device, "synthetic", 999, "connection", "connection", "connected", 1))
+        connection.commit()
+        pages_before = connection.execute("PRAGMA page_count").fetchone()[0]
+        connection.close()
+        statements = []
+        def connect(*args, **kwargs):
+            connection = sqlite3.connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
+        with self.open(connect=connect) as store:
+            statements.clear()
+            self.clock[0] = 1000 + RETENTION_SECONDS
+            for _ in range(18):
+                store.maintain()
+            status = store.status()
+            self.assertEqual(status["event_count"], 0)
+            self.assertEqual(status["window_count"], 60481)
+            self.assertFalse(status["maintenance_pending"])
+            self.assertIsNone(status["error"])
+            self.assertLessEqual((self.root / (DATABASE + "-wal")).stat().st_size, WAL_LIMIT)
+            connection = sqlite3.connect(self.root / DATABASE)
+            try:
+                actual_query = next(sql for sql in statements if sql.startswith("SELECT id FROM windows "))
+                plan = connection.execute("EXPLAIN QUERY PLAN " + actual_query).fetchall()
+                self.assertTrue(any("SEARCH windows USING INDEX windows_time" in row[-1] for row in plan), plan)
+                self.assertLessEqual(connection.execute("PRAGMA page_count").fetchone()[0], pages_before)
+                self.assertEqual(connection.execute("SELECT count(*) FROM windows WHERE utc=995").fetchone()[0], 1)
+                self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            finally:
+                connection.close()
+
+    def test_one_table_per_callback_still_cleans_both_tables_and_finishes_pass(self):
+        ticks = [0.0]
+        def monotonic():
+            ticks[0] += 0.006
+            return ticks[0]
+        # Fill through the normal writer before switching to a clock that
+        # deterministically exhausts each idle callback after one table check.
+        with self.open() as store:
+            for index in range(64):
+                store.write_window(window(1000 + index))
+                store.write_event(event(1000 + index))
+        with self.open(monotonic=monotonic) as store:
+            self.clock[0] += RETENTION_SECONDS + 100
+            store.maintain()
+            store.maintain()
+            progress = store.status()
+            self.assertLess(progress["window_count"], 64)
+            self.assertLess(progress["event_count"], 64)
+            for _ in range(20):
+                store.maintain()
+            self.assertEqual(store.status()["window_count"], 0)
+            self.assertEqual(store.status()["event_count"], 0)
+            self.assertFalse(store.status()["maintenance_pending"])
 
     def test_retention_deletes_across_devices_and_reuses_freed_pages(self):
         with self.open() as store:

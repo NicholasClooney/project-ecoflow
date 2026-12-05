@@ -187,18 +187,23 @@ class HistoryStore:
     most two seconds draining, then either succeeds or reports a fixed failure.
     """
 
-    def __init__(self, directory, device_identity, *, now=time.time, connect=sqlite3.connect):
+    def __init__(self, directory, device_identity, *, now=time.time, connect=sqlite3.connect,
+                 monotonic=time.monotonic):
         if type(device_identity) is not str or not device_identity.strip():
             raise ValueError("A stable device identity is required")
         self.directory = Path(directory)
         self.path = self.directory / DATABASE
         self._now = now
+        self._monotonic = monotonic
         self._connection = None
         self._lock = None
         self._write_lock = None
         self._error = None
         self._last_maintenance = None
         self._maintenance_pending = False
+        self._maintenance_cutoff = None
+        self._maintenance_empty = set()
+        self._maintenance_table = 0
         self._pending = deque()
         self._pending_bytes = 0
         self._session = secrets.token_hex(16)
@@ -312,13 +317,13 @@ class HistoryStore:
     @contextmanager
     def _writer(self, *, wait=True, deadline=None):
         if deadline is None:
-            deadline = time.monotonic() + (0.05 if wait else 0)
+            deadline = self._monotonic() + (0.05 if wait else 0)
         while True:
             try:
                 fcntl.flock(self._write_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                if self._monotonic() >= deadline:
                     raise HistoryStoreBusy("History writer is temporarily busy; retry the operation") from None
                 time.sleep(0.001)
         try:
@@ -342,7 +347,7 @@ class HistoryStore:
         try:
             with self._writer(deadline=deadline):
                 for _ in range(16):
-                    if not self._pending or time.monotonic() >= deadline:
+                    if not self._pending or self._monotonic() >= deadline:
                         return
                     sql, values, expires, size = self._pending[0]
                     instant = self._now()
@@ -411,39 +416,56 @@ class HistoryStore:
 
     def maintain(self, *, complete=False):
         self._require_open()
-        deadline = time.monotonic() + CALLBACK_BUDGET
+        deadline = self._monotonic() + CALLBACK_BUDGET
         self._flush_pending(deadline=deadline)
         if self._pending:
             return
         instant = self._now()
         _number(instant, minimum=0)
-        if self._last_maintenance is not None and 0 <= instant - self._last_maintenance < 60:
-            return
-        self._maintenance_pending = True
+        if not self._maintenance_pending:
+            if self._last_maintenance is not None and 0 <= instant - self._last_maintenance < 60:
+                return
+            self._maintenance_pending = True
+            self._maintenance_cutoff = instant - RETENTION_SECONDS
+            self._maintenance_empty.clear()
         batches = 0
         try:
-            for table, age in (("windows", "utc + duration_s"), ("events", "utc")):
-                while True:
-                    if not complete and time.monotonic() >= deadline:
+            while len(self._maintenance_empty) < 2:
+                if not complete and self._monotonic() >= deadline:
+                    return
+                table = ("windows", "events")[self._maintenance_table]
+                if table in self._maintenance_empty:
+                    self._maintenance_table = 1 - self._maintenance_table
+                    continue
+                with self._writer(wait=False):
+                    # Nonnegative duration means every expired window also has
+                    # utc < cutoff. Use that indexed range before checking end
+                    # time; current seven-day windows must never be table-scanned.
+                    condition = "utc < ? AND utc + duration_s < ?" if table == "windows" else "utc < ?"
+                    values = ((self._maintenance_cutoff, self._maintenance_cutoff, DELETE_BATCH)
+                              if table == "windows" else (self._maintenance_cutoff, DELETE_BATCH))
+                    ids = [row[0] for row in self._connection.execute(
+                        f"SELECT id FROM {table} WHERE {condition} ORDER BY utc LIMIT ?", values).fetchall()]
+                    # Keep the next table and completed checks across interrupted
+                    # callbacks. A large window backlog cannot starve events.
+                    self._maintenance_table = 1 - self._maintenance_table
+                    if not ids:
+                        self._maintenance_empty.add(table)
+                        continue
+                    if not self._wal_guard(defer=True):
                         return
-                    with self._writer(wait=False):
-                        ids = [row[0] for row in self._connection.execute(
-                            f"SELECT id FROM {table} WHERE {age} < ? LIMIT ?",
-                            (instant - RETENTION_SECONDS, DELETE_BATCH)).fetchall()]
-                        if not ids:
-                            break
-                        if not self._wal_guard(defer=True):
-                            return
-                        self._connection.execute("BEGIN IMMEDIATE")
-                        self._connection.execute(
-                            f"DELETE FROM {table} WHERE id IN ({','.join('?' for _ in ids)})", ids)
-                        self._connection.execute("COMMIT")
-                        self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    batches += 1
-                    if not complete and batches >= MAINTENANCE_BATCHES:
-                        return
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    self._connection.execute(
+                        f"DELETE FROM {table} WHERE id IN ({','.join('?' for _ in ids)})", ids)
+                    self._connection.execute("COMMIT")
+                    self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                batches += 1
+                if not complete and batches >= MAINTENANCE_BATCHES:
+                    return
             self._maintenance_pending = False
-            self._last_maintenance = instant
+            # If a pass was delayed for a long time, the next tick can start a
+            # fresh cutoff immediately instead of waiting another full minute.
+            self._last_maintenance = self._maintenance_cutoff + RETENTION_SECONDS
         except HistoryStoreBusy:
             # Retention can retry on the next idle tick. It never drops a row
             # submitted by the model and never permanently disables recording.
@@ -493,9 +515,9 @@ class HistoryStore:
         if self._connection is None:
             return
         try:
-            deadline = time.monotonic() + CLOSE_BUDGET
-            while self._pending and time.monotonic() < deadline:
-                self._flush_pending(deadline=min(deadline, time.monotonic() + CALLBACK_BUDGET))
+            deadline = self._monotonic() + CLOSE_BUDGET
+            while self._pending and self._monotonic() < deadline:
+                self._flush_pending(deadline=min(deadline, self._monotonic() + CALLBACK_BUDGET))
                 if self._pending:
                     time.sleep(0.001)
             if self._pending:
