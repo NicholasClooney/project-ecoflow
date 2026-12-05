@@ -70,7 +70,7 @@ uv build
 ECOFLOW_TEST_DIST="$PWD/dist" uv run python -m unittest discover -s tests -p test_distribution.py -v
 uv venv /path/to/isolated-env --python 3.13
 uv pip install --python /path/to/isolated-env/bin/python \
-  './dist/ecoflow_ble_probe-0.1.0-py3-none-any.whl'
+  './dist/ecoflow_ble_probe-1.0.0-py3-none-any.whl'
 cd /path/outside/repository
 /path/to/isolated-env/bin/ecoflow-battery-sample --help
 /path/to/isolated-env/bin/python -m ecoflow_ble.account_tool --help
