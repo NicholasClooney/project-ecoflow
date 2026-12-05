@@ -128,7 +128,7 @@ class BoardState:
             readings = data.get("readings")
             if not isinstance(readings, (list, tuple)):
                 if event == "battery_candidate":
-                    self._observe_battery_state([], received_at)
+                    self.invalidate_battery_state(received_at=received_at)
                 return
             for item in readings:
                 if not isinstance(item, Mapping):
@@ -151,13 +151,23 @@ class BoardState:
                         continue
                     candidates.append((field, value))
         if event == "battery_candidate":
-            self._observe_battery_state(candidates, received_at)
+            reported = [item for item in readings if isinstance(item, Mapping)
+                        and item.get("field") == "cms_chg_dsg_state"]
+            # Display uploads are partial. An omitted state neither refreshes
+            # nor invalidates the previous state; malformed/duplicate states do.
+            if reported:
+                self._observe_battery_state(candidates if len(reported) == 1 else [], received_at)
         for key, value in candidates:
             previous = self._samples.get(key)
             if previous is None or received_at >= previous.received_at:
                 self._samples[key] = _Sample(value, received_at, self._generation)
                 if self.last_sample_at is None or received_at > self.last_sample_at:
                     self.last_sample_at = received_at
+
+    def invalidate_battery_state(self, *, received_at):
+        """Explicit parse/state failure, distinct from a valid partial upload."""
+        if _finite(received_at):
+            self._observe_battery_state([], received_at)
 
     def _observe_battery_state(self, candidates, received_at):
         """Count only consecutive, fresh authenticated battery-state samples."""
@@ -168,7 +178,7 @@ class BoardState:
         previous = self._previous_battery_state
         self._discharge_seconds = self._discharge_total(received_at)
         self._previous_battery_state = None
-        # A missing/ambiguous state, Idle, unknown or offline sample breaks continuity.
+        # An invalid/ambiguous state, Idle, unknown or offline sample breaks continuity.
         if self.connection != "connected" or len(states) != 1 or states[0] not in (1, 2):
             return
         value = states[0]

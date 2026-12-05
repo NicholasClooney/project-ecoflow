@@ -47,17 +47,14 @@ class DischargeStateTests(unittest.TestCase):
         battery(self.state, 19, 1)
         self.assert_metrics(20, 2, 8)
 
-    def test_idle_unknown_missing_invalid_and_disconnect_break_charging_transition(self):
-        for interruption in (0, 99, None, 1.5, "limit-only", "disconnect", "expired"):
+    def test_idle_unknown_invalid_and_disconnect_break_charging_transition(self):
+        for interruption in (0, 99, 1.5, "disconnect", "expired"):
             with self.subTest(interruption=interruption):
                 self.setUp()
                 battery(self.state, 10, 2)
                 if interruption == "disconnect":
                     self.state.set_connection("disconnected", now=11)
                     self.state.set_connection("connected", now=12)
-                elif interruption == "limit-only":
-                    self.state.observe("battery_candidate", {"authenticated": True, "readings": [
-                        {"field": "cms_max_chg_soc", "value": 80}]}, received_at=11)
                 elif interruption != "expired":
                     battery(self.state, 11, interruption)
                 restored = 16 if interruption == "expired" else 12
@@ -68,7 +65,7 @@ class DischargeStateTests(unittest.TestCase):
                 self.assert_metrics(restored + 4, 1, 3)
 
     def test_interrupted_discharge_keeps_elapsed_time_but_never_counts_the_missing_gap(self):
-        for interruption in (0, 99, None, "disconnect", "expired"):
+        for interruption in (0, 99, "disconnect", "expired"):
             with self.subTest(interruption=interruption):
                 self.setUp()
                 battery(self.state, 10, 1)
@@ -113,7 +110,7 @@ class DischargeStateTests(unittest.TestCase):
                 self.assertEqual(self.state.snapshot(now=at), first)
                 self.state.snapshot(now=at + 0.9)
         self.assertEqual(self.state.snapshot(now=30), unread.snapshot(now=30))
-        self.assert_metrics(30, 1, 4)
+        self.assert_metrics(30, 1, 8)
 
     def test_recording_toggle_starts_new_files_without_resetting_session_metrics(self):
         clock = [10]

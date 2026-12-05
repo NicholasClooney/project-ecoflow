@@ -397,8 +397,7 @@ async def collect_board(operation, *, state, now=time.monotonic, utc=time.time,
                 state.diagnostics.observe(observation, received_at=received_at)
                 safe = validate_observation(observation)
                 if safe is not None and safe["recognized_route"] and safe["parse_failure"]:
-                    state.observe("battery_candidate", {"authenticated": True, "readings": []},
-                                  received_at=received_at)
+                    state.invalidate_battery_state(received_at=received_at)
                     if history is not None:
                         history.invalidate(None, monotonic=received_at,
                                            utc=utc() - max(0, now() - received_at))
@@ -413,6 +412,15 @@ async def collect_board(operation, *, state, now=time.monotonic, utc=time.time,
             if invalid:
                 history.invalidate(list(invalid), monotonic=received_at,
                                    utc=utc() - max(0, now() - received_at))
+        if (candidate is None and event == "battery_candidate" and data.get("authenticated") is True
+                and type(data.get("readings")) is list):
+            # Rejected state values must still break the timing baseline, while
+            # remaining excluded from display candidates and private recordings.
+            reported = [item for item in data["readings"][:20] if isinstance(item, Mapping)
+                        and item.get("field") == "cms_chg_dsg_state"]
+            if any(candidate_event(event, {"authenticated": True, "readings": [item]}) is None
+                   for item in reported):
+                state.invalidate_battery_state(received_at=received_at)
         if candidate is not None:
             state.observe(event, candidate, received_at=received_at)
             if history is not None and state.connection == "connected":
